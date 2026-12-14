@@ -1,0 +1,67 @@
+name: Prepare the Windows build
+description: >-
+  Check out zelium, set up Python and the Windows SDK, and copy everything to C:\zw, where the
+  build runs (the workspace drive of a GitHub-hosted runner is small).
+inputs:
+  zelium-sha:
+    description: zeliumhq/zelium commit to build
+    required: true
+  zelium-token:
+    description: Token that can read zeliumhq/zelium (secret ZELIUM_REPO_TOKEN)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Record job start
+      shell: pwsh
+      run: '"ZELIUM_JOB_STARTED_AT=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+
+    - name: Check out zelium
+      uses: actions/checkout@v4
+      with:
+        repository: zeliumhq/zelium
+        ref: ${{ inputs.zelium-sha }}
+        token: ${{ inputs.zelium-token }}
+        path: zelium
+        persist-credentials: false
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    # The SDK helium-windows builds with.
+    - name: Install Windows SDK 10.0.28000.0
+      shell: pwsh
+      run: |
+        if (Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um\Windows.h") { exit 0 }
+        Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2370315' -OutFile "$env:RUNNER_TEMP\winsdksetup.exe"
+        $installer = Start-Process "$env:RUNNER_TEMP\winsdksetup.exe" -ArgumentList '/quiet', '/norestart', '/features', '+' -Wait -PassThru
+        if ($installer.ExitCode -notin @(0, 3010)) { throw "Windows SDK installation failed: $($installer.ExitCode)" }
+
+    - name: Copy to C:\zw
+      shell: pwsh
+      env:
+        ZELIUM_SHA: ${{ inputs.zelium-sha }}
+      run: |
+        robocopy $env:GITHUB_WORKSPACE C:\zw /E /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+        # build.py and the package names take the zelium commit from here.
+        "ZELIUM_REVISION=$env:ZELIUM_SHA" >> $env:GITHUB_ENV
+        exit 0
+
+    - name: Install Python packages
+      shell: pwsh
+      run: |
+        python -m pip install --disable-pip-version-check requests Pillow
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    - name: Show disk space
+      shell: pwsh
+      run: |
+        Get-PSDrive -PSProvider FileSystem | Where-Object Used -ne $null |
+          Format-Table Name, @{n = 'Free GB'; e = { [math]::Round($_.Free / 1GB, 1) } },
+            @{n = 'Used GB'; e = { [math]::Round($_.Used / 1GB, 1) } } | Out-String | Write-Host
+        $free = (Get-PSDrive C).Free / 1GB
+        # A finished build and its packed copy take about 100 GB.
+        if ($free -lt 100) { Write-Host "::warning::C: has $([math]::Round($free)) GB free; a full build may run out" }

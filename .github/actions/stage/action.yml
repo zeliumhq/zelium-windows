@@ -1,0 +1,112 @@
+name: Build stage
+description: >-
+  Unpack the previous stage's tree, build until the job's time is nearly up, and save the tree
+  for the next stage unless the build finished with time left to package it here.
+inputs:
+  arch:
+    description: x64 or arm64
+    required: true
+  profile:
+    description: official or fast (see zelium_windows/gn_args.py)
+    required: true
+  restore:
+    description: Unpack the tree a previous stage saved
+    required: true
+  save-tree:
+    description: Save the tree for a later job when this one does not package
+    default: 'true'
+  package-here:
+    description: Package in this job when the build finishes with time to spare
+    default: 'true'
+  job-minutes:
+    description: The job's timeout-minutes, which the build's own deadline is derived from
+    required: true
+outputs:
+  finished:
+    description: The build is complete
+    value: ${{ steps.build.outputs.finished }}
+  package-here:
+    description: The build finished early enough to package in this job
+    value: ${{ steps.build.outputs.package-here }}
+runs:
+  using: composite
+  steps:
+    - name: Download the tree
+      if: inputs.restore == 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: C:\zw\helium-windows\build
+
+    - name: Unpack the tree
+      if: inputs.restore == 'true'
+      shell: pwsh
+      working-directory: C:\zw\helium-windows\build
+      run: |
+        7z x tree.zip -y -bso0 -bsp0
+        if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
+        Remove-Item tree.zip
+
+    - name: Build
+      id: build
+      shell: pwsh
+      working-directory: C:\zw
+      env:
+        ZELIUM_ARCH: ${{ inputs.arch }}
+        ZELIUM_PROFILE: ${{ inputs.profile }}
+        ZELIUM_PACKAGE_HERE: ${{ inputs.package-here }}
+        ZELIUM_JOB_MINUTES: ${{ inputs.job-minutes }}
+      run: |
+        $started = [long]$env:ZELIUM_JOB_STARTED_AT
+        $jobSeconds = [long]$env:ZELIUM_JOB_MINUTES * 60
+        # Leave an hour to pack and upload the tree (a 2-core runner packs ~60 GB slowly).
+        if (-not $env:ZELIUM_STAGE_SECONDS) { $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 3600 }
+
+        $buildArgs = @('build.py', '--ci', $started, '--profile', $env:ZELIUM_PROFILE)
+        if ($env:ZELIUM_ARCH -eq 'arm64') { $buildArgs += '--arm' }
+        python @buildArgs
+        $code = $LASTEXITCODE
+        if ($code -ne 0 -and $code -ne 42) { throw "build.py failed: $code" }
+
+        $finished = $code -eq 0
+        $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $started
+        # Packaging (signing, the installers, the upload) takes up to an hour on 2 cores.
+        $packageHere = $finished -and $env:ZELIUM_PACKAGE_HERE -eq 'true' -and $elapsed -lt $jobSeconds - 75 * 60
+        "finished=$("$finished".ToLower())" >> $env:GITHUB_OUTPUT
+        "package-here=$("$packageHere".ToLower())" >> $env:GITHUB_OUTPUT
+        Write-Host "finished: $finished, package here: $packageHere, $([math]::Round($elapsed / 60)) minutes into the job"
+
+    - name: Pack the tree
+      if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
+      shell: pwsh
+      working-directory: C:\zw\helium-windows\build
+      run: |
+        Remove-Item -Recurse -Force download_cache -ErrorAction SilentlyContinue
+        # -mtc keeps the timestamps ninja compares; -mx=1 because CPU time is the bottleneck.
+        7z a -tzip tree.zip src -mx=1 -mtc=on -bso0 -bsp0
+        if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
+        Write-Host "tree.zip: $([math]::Round((Get-Item tree.zip).Length / 1GB, 1)) GB"
+
+    - name: Upload the tree
+      id: upload
+      if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: C:\zw\helium-windows\build\tree.zip
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+        overwrite: true
+
+    - name: Upload the tree again
+      if: steps.upload.outcome == 'failure'
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: C:\zw\helium-windows\build\tree.zip
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+        overwrite: true

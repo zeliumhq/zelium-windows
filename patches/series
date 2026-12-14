@@ -1,0 +1,3 @@
+# Windows-only zelium patches, applied after zeliumhq/zelium's own series.
+# Each must apply with --fuzz=0 on top of it (tools/patch_check.py checks that).
+zelium-windows/side-by-side-install.patch

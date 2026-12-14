@@ -1,0 +1,67 @@
+name: Lint
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Workflows and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check that build-steps.yml is generated
+        run: python3 tools/gen_build_steps.py --check
+
+      - name: Compile the Python scripts
+        run: python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py
+
+      - name: actionlint
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+
+  patches:
+    name: Patches against zelium main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for the zelium token
+        id: token
+        env:
+          HAS_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN != '' }}
+        run: |
+          echo "present=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+          [ "$HAS_TOKEN" = true ] || echo "::warning::ZELIUM_REPO_TOKEN is not set; skipping"
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'true'
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out zelium
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: zeliumhq/zelium
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          path: zelium
+          persist-credentials: false
+
+      - name: Check that helium-windows pins zelium's Helium
+        if: steps.token.outputs.present == 'true'
+        run: python3 tools/align.py check --zelium zelium
+
+      - name: Apply all patches to the Windows sources
+        if: steps.token.outputs.present == 'true'
+        env:
+          ZELIUM_DIR: zelium
+        run: python3 tools/patch_check.py

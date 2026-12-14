@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# The zeliumhq/zelium checkout build.py and CI use (ZELIUM_DIR).
+/zelium/

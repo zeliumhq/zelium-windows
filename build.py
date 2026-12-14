@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+# Copyright 2026 The zelium Authors
+# You can use, redistribute, and/or modify this source code under
+# the terms of the GPL-3.0 license that can be found in the LICENSE file.
+"""Zelium build script for Windows.
+
+Prepares the source tree the way helium-windows' build.py does, with zelium's patches and files
+added after Helium's patches and before Helium's substitutions, then builds the release targets.
+
+    python build.py [--profile official|fast] [--zelium DIR] [-j N] [--arm]
+
+In CI (--ci START), a run stops before the job's time is up and exits with 42; the next stage
+continues in the same tree (see .github/actions/stage).
+"""
+
+import argparse
+import ctypes
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Puts helium-windows and helium-chromium/utils on sys.path.
+import zelium_windows  # pylint: disable=unused-import
+from zelium_windows import ZELIUM_DIR, gn_args, patching, strings
+
+# pylint: disable=wrong-import-order
+from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
+from scripts.toolchain import make_tmp_paths  # helium-windows
+from _common import USE_REGISTRY, ExtractorEnum  # helium-chromium/utils
+
+# GitHub stops a job after 6 hours. The build stops before that, leaving time to pack the tree
+# and upload it for the next stage; 2-core runners compress slowly.
+_CI_STAGE_SECONDS = float(os.environ.get('ZELIUM_STAGE_SECONDS') or 5 * 60 * 60)
+
+# Zelium does not ship chromedriver, which helium-windows also builds.
+TARGETS = ('chrome', 'setup', 'mini_installer')
+
+# Which zelium commit the tree holds, so a later stage never mixes in another one.
+_REVISION_STAMP = SOURCE_TREE / '.zelium-revision'
+
+
+def zelium_revision(zelium_dir):
+    """The zelium commit being built: ZELIUM_REVISION, else the checkout's HEAD"""
+    revision = os.environ.get('ZELIUM_REVISION')
+    if revision:
+        return revision
+    try:
+        return subprocess.run(['git', '-C', str(zelium_dir), 'rev-parse', 'HEAD'],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return 'unknown'
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--7z-path', dest='sevenz_path', default=USE_REGISTRY,
+                        help='7-Zip\'s 7z binary, or _use_registry. Default: %(default)s')
+    parser.add_argument('--winrar-path', dest='winrar_path', default=USE_REGISTRY,
+                        help='WinRAR\'s winrar.exe, or _use_registry. Default: %(default)s')
+    parser.add_argument('-j', type=int, dest='thread_count', help='Parallel build jobs')
+    parser.add_argument('--ci', type=int, metavar='START',
+                        help='Unix time the CI job started; stop in time and exit with 42')
+    parser.add_argument('--arm', action='store_true', help='Build for ARM64')
+    parser.add_argument('--profile', choices=gn_args.PROFILES, default='official',
+                        help='GN configuration. Default: %(default)s')
+    parser.add_argument('--zelium', type=Path, default=ZELIUM_DIR,
+                        help='zeliumhq/zelium checkout. Default: %(default)s')
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument('--tarball', dest='tarball', action='store_true',
+                         help='Download prepared Chromium archives (default for x64)')
+    sources.add_argument('--clone', dest='tarball', action='store_false',
+                         help='Clone Chromium with gclient (default for ARM64)')
+    parser.set_defaults(tarball=None)
+    args = parser.parse_args()
+    if args.tarball is None:
+        args.tarball = not args.arm
+    if args.tarball and args.arm:
+        parser.error('the prepared Windows archive targets x64; use --clone for ARM64')
+    args.zelium = args.zelium.resolve()
+    if not (args.zelium / 'patches' / 'series').is_file():
+        parser.error(f'no zelium checkout at {args.zelium}; check out zeliumhq/zelium there or '
+                     'pass --zelium')
+    return args
+
+
+def prepare_source(args, revision):
+    SOURCE_TREE.mkdir(parents=True, exist_ok=True)
+    DOWNLOAD_CACHE.mkdir(parents=True, exist_ok=True)
+
+    source.fetch(args.tarball, args.arm, {
+        ExtractorEnum.SEVENZIP: args.sevenz_path,
+        ExtractorEnum.WINRAR: args.winrar_path,
+    })
+    source.prune()
+    # helium-chromium's patches and chromium/ files, then helium-windows' patches.
+    source.apply_patches()
+    # zelium's, at the point its Linux build applies them: after Helium's patches, before the
+    # substitutions (which zelium's patches are not written against).
+    patch_bin = source._PATCH_BIN  # pylint: disable=protected-access
+    patching.apply_zelium(SOURCE_TREE, args.zelium, patch_bin)
+
+    if remoteexec.enabled():
+        remoteexec.fetch_linux_clang()
+    # helium-windows' source.substitute() without the name substitution (zelium_windows/strings.py).
+    strings.substitute(SOURCE_TREE)
+    source.set_version()
+    source.copy_resources()
+    remoteexec.configure()
+    _REVISION_STAMP.write_text(revision + '\n', encoding='utf-8')
+
+
+def default_jobs():
+    """On a GitHub-hosted runner: one job per 3 GiB of RAM, at most one per CPU"""
+    if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.name != 'nt':
+        return None
+
+    class MemoryStatus(ctypes.Structure):  # pylint: disable=too-few-public-methods
+        _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
+                    ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                    ('ullTotalPageFile', ctypes.c_ulonglong),
+                    ('ullAvailPageFile', ctypes.c_ulonglong),
+                    ('ullTotalVirtual', ctypes.c_ulonglong),
+                    ('ullAvailVirtual', ctypes.c_ulonglong),
+                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+
+    status = MemoryStatus(dwLength=ctypes.sizeof(MemoryStatus))
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    return max(1, min(os.cpu_count() or 1, status.ullTotalPhys // (3 << 30)))
+
+
+def main():
+    args = parse_args()
+    revision = zelium_revision(args.zelium)
+    make_tmp_paths()  # ninja fails without TMP and TEMP, on a fresh runner too
+    print(f'zelium {revision}, profile {args.profile}, {"arm64" if args.arm else "x64"}',
+          flush=True)
+
+    # A CI stage after the first resumes the previous stage's tree.
+    if not args.ci or not (SOURCE_TREE / 'BUILD.gn').exists():
+        prepare_source(args, revision)
+        if args.ci:
+            # The unpacked archives are no longer needed, and a runner's disk is small.
+            shutil.rmtree(DOWNLOAD_CACHE, ignore_errors=True)
+    elif _REVISION_STAMP.is_file():
+        built = _REVISION_STAMP.read_text(encoding='utf-8').strip()
+        if revision not in ('unknown', built):
+            sys.exit(f'The tree has zelium {built}, this checkout is {revision}')
+
+    if not args.ci or not OUT_DIR.exists():
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        (OUT_DIR / 'args.gn').write_text(gn_args.windows_args(args.arm, args.profile),
+                                         encoding='utf-8')
+    if not args.ci or not (OUT_DIR / 'build.ninja').exists():
+        gn.gen()
+
+    timeout = None
+    if args.ci:
+        timeout = int(_CI_STAGE_SECONDS - (int(time.time()) - args.ci))
+        print(f'{timeout} seconds left for the build in this stage', flush=True)
+        if timeout <= 0:
+            sys.exit(42)
+
+    jobs = args.thread_count or os.environ.get('ZELIUM_BUILD_JOBS') or default_jobs()
+    gn.autoninja(TARGETS, str(jobs) if jobs else None, timeout)
+
+
+if __name__ == '__main__':
+    main()

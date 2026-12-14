@@ -1,0 +1,201 @@
+name: Build Zelium for Windows
+run-name: Zelium ${{ inputs.zelium-ref }} for Windows (${{ inputs.arch }}, ${{ inputs.profile }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      zelium-ref:
+        description: zeliumhq/zelium branch, tag or commit to build
+        default: main
+      arch:
+        description: Target CPU
+        type: choice
+        options: [x64, arm64, both]
+        default: x64
+      runner:
+        description: >-
+          Runner label (windows-2025, or a larger runner's name), or a JSON array of labels for
+          a self-hosted runner, e.g. ["self-hosted","windows","x64"]
+        default: windows-2025
+      job-minutes:
+        description: Minutes per job; 360 is GitHub-hosted's limit, a self-hosted runner can take more
+        default: '360'
+      profile:
+        description: official is the release build (LTO, PGO); fast only checks that it builds
+        type: choice
+        options: [official, fast]
+        default: official
+      do-release:
+        description: Publish the packages when the build is done (official only)
+        type: boolean
+        default: false
+      release-to:
+        description: >-
+          zelium-windows: a pre-release of this repository, tagged <helium version>-<zelium commit>.
+          zelium-dev: replace the Windows files of zeliumhq/zelium's dev pre-release (needs a token
+          that can write to zeliumhq/zelium).
+        type: choice
+        options: [zelium-windows, zelium-dev]
+        default: zelium-windows
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Check the sources
+    runs-on: ubuntu-latest
+    outputs:
+      zelium-sha: ${{ steps.resolve.outputs.sha }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      arches: ${{ steps.resolve.outputs.arches }}
+      runs-on: ${{ steps.resolve.outputs.runs-on }}
+    steps:
+      - name: Check the inputs and secrets
+        env:
+          HAS_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN != '' }}
+          PROFILE: ${{ inputs.profile }}
+          DO_RELEASE: ${{ inputs.do-release }}
+          JOB_MINUTES: ${{ inputs.job-minutes }}
+        run: |
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::error::Set the secret ZELIUM_REPO_TOKEN to a token that can read zeliumhq/zelium"
+            exit 1
+          fi
+          if [ "$DO_RELEASE" = true ] && [ "$PROFILE" != official ]; then
+            echo "::error::Only the official profile is released"
+            exit 1
+          fi
+          case "$JOB_MINUTES" in
+            ''|*[!0-9]*) echo "::error::job-minutes must be a number"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out zelium
+        uses: actions/checkout@v4
+        with:
+          repository: zeliumhq/zelium
+          ref: ${{ inputs.zelium-ref }}
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          path: zelium
+          persist-credentials: false
+
+      - name: Resolve the commit and version
+        id: resolve
+        env:
+          ARCH: ${{ inputs.arch }}
+          RUNNER: ${{ inputs.runner }}
+        run: |
+          sha=$(git -C zelium rev-parse HEAD)
+          version=$(python3 helium-windows/helium-chromium/utils/helium_version.py --print \
+            --tree helium-windows/helium-chromium --platform-tree helium-windows)
+          case "$ARCH" in
+            both) arches='["x64","arm64"]' ;;
+            *) arches="[\"$ARCH\"]" ;;
+          esac
+          case "$RUNNER" in
+            \[*) runs_on=$(jq -c . <<< "$RUNNER") ;;
+            *) runs_on=$(jq -cn --arg label "$RUNNER" '$label') ;;
+          esac
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "tag=$version-${sha:0:8}"
+            echo "arches=$arches"
+            echo "runs-on=$runs_on"
+          } >> "$GITHUB_OUTPUT"
+          echo "zelium $sha, Helium $version, $ARCH on $runs_on"
+
+      # zelium's patches are written against one helium-chromium; helium-windows must pin it.
+      - name: Check that helium-windows pins zelium's Helium
+        run: python3 tools/align.py check --zelium zelium
+
+      # zelium's own patch lint, with helium-windows' (identical) helium-chromium standing in for
+      # helium-linux's.
+      - name: Check zelium's patches
+        run: |
+          mkdir -p zelium/helium-linux
+          ln -sfn ../../helium-windows/helium-chromium zelium/helium-linux/helium-chromium
+          python3 zelium/scripts/check_patches.py
+
+      # A patch that does not apply would fail the first Windows stage after an hour; this
+      # finds it in a few minutes.
+      - name: Apply all patches to the Windows sources
+        env:
+          ZELIUM_DIR: zelium
+        run: python3 tools/patch_check.py
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
+      fail-fast: false
+    permissions:
+      contents: read
+      actions: write  # deletes the tree artifact once packaged
+    uses: ./.github/workflows/build-steps.yml
+    secrets: inherit
+    with:
+      arch: ${{ matrix.arch }}
+      profile: ${{ inputs.profile }}
+      zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
+      runs-on: ${{ needs.prepare.outputs.runs-on }}
+      job-minutes: ${{ fromJSON(inputs.job-minutes) }}
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    if: inputs.do-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zelium-windows-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to this repository
+        if: inputs.release-to == 'zelium-windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ZELIUM_SHA: ${{ needs.prepare.outputs.zelium-sha }}
+        run: |
+          cat dist/*SHA256SUMS* > SHA256SUMS.txt
+          rm dist/*SHA256SUMS*
+          notes="Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/* SHA256SUMS.txt
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "Zelium $TAG" --notes "$notes" dist/* SHA256SUMS.txt
+          fi
+
+      - name: Publish to zelium's dev pre-release
+        if: inputs.release-to == 'zelium-dev'
+        env:
+          GH_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=()
+          for file in dist/zelium_*-installer.exe dist/zelium_*-windows.zip; do
+            case "$file" in *-mini-installer.exe) continue ;; esac
+            # zelium_<version>-<commit>_<cpu>-installer.exe -> zelium-dev-windows-<cpu>-installer.exe
+            name=$(basename "$file" | sed -E 's/^zelium_[^_]+_([a-z0-9]+)-(installer\.exe|windows\.zip)$/zelium-dev-windows-\1-\2/')
+            name=${name/-windows.zip/.zip}
+            cp "$file" "$name"
+            files+=("$name")
+          done
+          [ ${#files[@]} -gt 0 ] || { echo "::error::no packages"; exit 1; }
+          sha256sum "${files[@]}" > zelium-dev-windows-SHA256SUMS.txt
+          gh release upload dev -R zeliumhq/zelium --clobber "${files[@]}" zelium-dev-windows-SHA256SUMS.txt

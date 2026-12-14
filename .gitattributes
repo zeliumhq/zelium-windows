@@ -1,0 +1,3 @@
+# Patches apply with --fuzz=0 and no whitespace leniency: keep every file byte for byte.
+* -text
+*.patch linguist-language=C++
