@@ -77,12 +77,17 @@ Without signing secrets the packages are unsigned and SmartScreen warns on first
 
 These are estimates until the first build has run; each stage's log shows how far ninja got.
 A Chromium official build (ThinLTO, PGO) takes very roughly 60 to 100 core hours on Windows.
+It optimizes with Helium's PGO profile, or with the one Chromium pins when Helium publishes none
+for the architecture (arm64 so far); without either the build stops before compiling. It has no
+debug symbols (zelium publishes none), which keeps the PDB of `chrome.dll` small.
 
 - **`windows-2025` in a private repository** has 2 cores and 8 GB of RAM, and a job ends after
   6 hours, about 4 of them building once the tree is unpacked and packed again; its 2 vCPUs are
   two threads of one core. An official x64 build then takes some 10 to 20 stages (the chain has
   24), two to five days, and at GitHub's $0.010 per Windows minute about $35 to $70. The link of `chrome.dll` with ThinLTO in 8 GB is
-  the step most likely to fail.
+  the step most likely to fail; each stage on a GitHub-hosted runner first adds a pagefile of up
+  to 32 GB on the drive with the most room to spare, so that the link can commit far more memory
+  than the runner has.
 - A GitHub Free organization includes $12 of Actions minutes a month and 500 MB of artifact
   storage; without a payment method Actions stop there, before the first tree is handed on. A
   payment method and an Actions budget are needed either way.

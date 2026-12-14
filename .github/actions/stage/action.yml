@@ -47,6 +47,123 @@ runs:
         if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
         Remove-Item tree.zip
 
+    # The ThinLTO link of chrome.dll is one lld-link process whose commit charge can pass a
+    # GitHub-hosted runner's RAM, and Windows fails an allocation once RAM plus the pagefile is
+    # committed. Each stage is a fresh VM, so every one adds a pagefile before it builds, on the
+    # fixed drive with the most room after C: keeps the space the tree needs. The pagefile is
+    # created with NtCreatePagingFile, which takes effect at once; the registry setting would
+    # need a reboot. Best effort: a runner that refuses keeps its own pagefile.
+    - name: Enlarge the pagefile
+      if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        $minimumGB = 16
+        $maximumGB = 32
+        # C:\zw grows to about 100 GB with the packed tree (see prepare-environment).
+        $reserveGB = @{ 'C:' = 110 }
+        $otherReserveGB = 10
+
+        function Show-Memory {
+          $system = Get-CimInstance Win32_OperatingSystem
+          Write-Host ('RAM {0:N1} GB, commit limit {1:N1} GB, {2:N1} GB of it free' -f
+            ($system.TotalVisibleMemorySize / 1MB), ($system.TotalVirtualMemorySize / 1MB),
+            ($system.FreeVirtualMemory / 1MB))
+          foreach ($file in @(Get-CimInstance Win32_PageFileUsage)) {
+            Write-Host ('Pagefile {0}: {1:N1} GB, {2:N1} GB in use, peak {3:N1} GB' -f $file.Name,
+              ($file.AllocatedBaseSize / 1KB), ($file.CurrentUsage / 1KB), ($file.PeakUsage / 1KB))
+          }
+        }
+
+        try {
+          Show-Memory
+          Write-Host "Pagefile managed by Windows: $((Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile)"
+          $pagefiles = @(Get-CimInstance Win32_PageFileUsage)
+
+          $best = $null
+          foreach ($disk in Get-CimInstance Win32_LogicalDisk -Filter 'DriveType = 3') {
+            $drive = $disk.DeviceID
+            # A pagefile already on the drive is reused, so its space counts as free.
+            $existingGB = (($pagefiles | Where-Object { $_.Name -like "$drive\*" } |
+                Measure-Object AllocatedBaseSize -Sum).Sum) / 1KB
+            $reserve = if ($reserveGB.ContainsKey($drive)) { $reserveGB[$drive] } else { $otherReserveGB }
+            $spareGB = $disk.FreeSpace / 1GB + $existingGB - $reserve
+            Write-Host ('{0} {1:N1} GB free, pagefile {2:N1} GB, keeps {3} GB: {4:N1} GB to spare' -f
+              $drive, ($disk.FreeSpace / 1GB), $existingGB, $reserve, $spareGB)
+            if (-not $best -or $spareGB -gt $best.SpareGB) {
+              $best = [pscustomobject]@{ Drive = $drive; SpareGB = $spareGB; ExistingGB = $existingGB }
+            }
+          }
+          if (-not $best -or $best.SpareGB -lt $minimumGB) {
+            Write-Host "::warning::No drive has $minimumGB GB to spare for a pagefile; keeping the runner's"
+            exit 0
+          }
+
+          $maxGB = [math]::Floor([math]::Min($maximumGB, $best.SpareGB))
+          $minGB = [math]::Min($maxGB, [math]::Max($minimumGB, [math]::Ceiling($best.ExistingGB)))
+          if ($best.ExistingGB -ge $maxGB) {
+            Write-Host "$($best.Drive) already has a $([math]::Round($best.ExistingGB, 1)) GB pagefile"
+            exit 0
+          }
+
+          Add-Type -TypeDefinition @'
+        using System;
+        using System.Runtime.InteropServices;
+
+        public static class ZeliumPagingFile {
+            [StructLayout(LayoutKind.Sequential)]
+            private struct UnicodeString {
+                public ushort Length;
+                public ushort MaximumLength;
+                public IntPtr Buffer;
+            }
+
+            [DllImport("ntdll.dll")]
+            private static extern int RtlAdjustPrivilege(int privilege,
+                [MarshalAs(UnmanagedType.U1)] bool enable,
+                [MarshalAs(UnmanagedType.U1)] bool currentThread,
+                [MarshalAs(UnmanagedType.U1)] out bool wasEnabled);
+
+            [DllImport("ntdll.dll")]
+            private static extern int NtCreatePagingFile(ref UnicodeString fileName,
+                ref long minimumSize, ref long maximumSize, uint priority);
+
+            private const int SeCreatePagefilePrivilege = 15;
+
+            // Returns an NTSTATUS: 0 on success.
+            public static int Create(string path, long minimumBytes, long maximumBytes) {
+                bool wasEnabled;
+                int status = RtlAdjustPrivilege(SeCreatePagefilePrivilege, true, false, out wasEnabled);
+                if (status != 0) {
+                    return status;
+                }
+                string ntPath = @"\??\" + path;
+                UnicodeString name = new UnicodeString();
+                name.Length = (ushort)(ntPath.Length * 2);
+                name.MaximumLength = (ushort)(ntPath.Length * 2 + 2);
+                name.Buffer = Marshal.StringToHGlobalUni(ntPath);
+                try {
+                    return NtCreatePagingFile(ref name, ref minimumBytes, ref maximumBytes, 0);
+                } finally {
+                    Marshal.FreeHGlobal(name.Buffer);
+                }
+            }
+        }
+        '@
+
+          $path = "$($best.Drive)\pagefile.sys"
+          Write-Host "Setting $path to $minGB-$maxGB GB"
+          $status = [ZeliumPagingFile]::Create($path, [long]$minGB * 1GB, [long]$maxGB * 1GB)
+          if ($status -ne 0) {
+            Write-Host ('::warning::NtCreatePagingFile({0}) failed: NTSTATUS 0x{1:X8}' -f $path, $status)
+            exit 0
+          }
+          Show-Memory
+        } catch {
+          Write-Host "::warning::Could not enlarge the pagefile: $_"
+        }
+        exit 0
+
     - name: Build
       id: build
       shell: pwsh

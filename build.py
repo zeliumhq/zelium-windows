@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Puts helium-windows and helium-chromium/utils on sys.path.
 import zelium_windows  # pylint: disable=unused-import
-from zelium_windows import ZELIUM_DIR, gn_args, patching, strings
+from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, strings
 
 # pylint: disable=wrong-import-order
 from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
@@ -151,9 +151,14 @@ def main():
             sys.exit(f'The tree has zelium {built}, this checkout is {revision}')
 
     if not args.ci or not OUT_DIR.exists():
+        # Before OUT_DIR exists: a later CI stage takes an existing OUT_DIR as configured.
+        try:
+            gn_text = gn_args.windows_args(args.arm, args.profile)
+        except pgo.PgoProfileError as error:
+            pgo.github_error(str(error))
+            sys.exit(f'error: {error}')
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        (OUT_DIR / 'args.gn').write_text(gn_args.windows_args(args.arm, args.profile),
-                                         encoding='utf-8')
+        (OUT_DIR / 'args.gn').write_text(gn_text, encoding='utf-8')
     if not args.ci or not (OUT_DIR / 'build.ninja').exists():
         gn.gen()
 

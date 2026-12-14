@@ -4,14 +4,28 @@
 """GN args of the Windows build: helium-windows' own, with a build profile over them.
 
 `official` is Helium's release configuration as helium-windows writes it (is_official_build,
-ThinLTO, Helium's PGO profile when one is published). `fast` is for checking that zelium builds
-on Windows at all: no LTO, no PGO, no symbols, not a component build, so setup.exe and the mini
-installer still package it. It is not for release.
+ThinLTO, PGO), without debug info, and with Chromium's PGO profile when Helium publishes none
+(see pgo.py). `fast` is for checking that zelium builds on Windows at all: no LTO, no PGO, no
+symbols, not a component build, so setup.exe and the mini installer still package it. It is not
+for release.
 """
 
 import os
 
+from . import pgo
+
 PROFILES = ('official', 'fast')
+
+# Helium's flags.gn has symbol_level=1: every object carries line tables, and the ThinLTO link
+# of chrome.dll merges them into a large PDB, at a cost in RAM and disk a GitHub-hosted runner
+# does not have. Zelium publishes no symbols and its packages leave PDBs out (filescfg skips them). Windows
+# links with /DEBUG at symbol_level=0 too, so chrome.dll.pdb keeps the publics stream that the
+# official build's resource allowlist is read from.
+_OFFICIAL = {
+    'symbol_level': '0',
+    'blink_symbol_level': '0',
+    'v8_symbol_level': '0',
+}
 
 _FAST = {
     'is_official_build': 'false',
@@ -49,7 +63,7 @@ def merge(*layers):
 
 def windows_args(arm, profile):
     """Returns args.gn for a profile, starting from helium-windows' scripts/gn.py"""
-    from scripts import gn  # helium-windows, on sys.path from zelium_windows
+    from scripts import SOURCE_TREE, gn  # helium-windows, on sys.path from zelium_windows
 
     if profile not in PROFILES:
         raise ValueError(f'unknown profile {profile!r}, expected one of {PROFILES}')
@@ -58,7 +72,8 @@ def windows_args(arm, profile):
             print(f'Ignoring {name}: Helium\'s updater stays off in zelium builds', flush=True)
 
     # dev=True is helium-windows' component build without PGO; the fast profile overrides it.
+    # dev=False also downloads Helium's PGO profile, when there is one.
     helium = gn.args(arm, dev=profile != 'official')
     if profile == 'official':
-        return merge(helium)
+        return merge(helium, _OFFICIAL, pgo.official_args(arm, parse(helium), SOURCE_TREE))
     return merge(helium, _FAST)
