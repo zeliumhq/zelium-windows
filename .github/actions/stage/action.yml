@@ -36,12 +36,12 @@ runs:
       uses: actions/download-artifact@v4
       with:
         name: zelium-tree-${{ inputs.arch }}
-        path: C:\zw\helium-windows\build
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
 
     - name: Unpack the tree
       if: inputs.restore == 'true'
       shell: pwsh
-      working-directory: C:\zw\helium-windows\build
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
       run: |
         7z x tree.zip -y -bso0 -bsp0
         if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
@@ -50,9 +50,10 @@ runs:
     # The ThinLTO link of chrome.dll is one lld-link process whose commit charge can pass a
     # GitHub-hosted runner's RAM, and Windows fails an allocation once RAM plus the pagefile is
     # committed. Each stage is a fresh VM, so every one adds a pagefile before it builds, on the
-    # fixed drive with the most room after C: keeps the space the tree needs. The pagefile is
-    # created with NtCreatePagingFile, which takes effect at once; the registry setting would
-    # need a reboot. Best effort: a runner that refuses keeps its own pagefile.
+    # fixed drive with the most room once the build drive (ZELIUM_ROOT) keeps the space the tree
+    # needs and every other drive a little for the system. The pagefile is created with
+    # NtCreatePagingFile, which takes effect at once; the registry setting would need a reboot.
+    # Best effort: a runner that refuses keeps its own pagefile.
     - name: Enlarge the pagefile
       if: runner.os == 'Windows' && runner.environment == 'github-hosted'
       continue-on-error: true
@@ -60,8 +61,8 @@ runs:
       run: |
         $minimumGB = 16
         $maximumGB = 32
-        # C:\zw grows to about 100 GB with the packed tree (see prepare-environment).
-        $reserveGB = @{ 'C:' = 110 }
+        # The tree grows to about 100 GB with its packed copy (see prepare-environment).
+        $reserveGB = @{ (Split-Path -Qualifier $env:ZELIUM_ROOT) = 110 }
         $otherReserveGB = 10
 
         function Show-Memory {
@@ -167,7 +168,7 @@ runs:
     - name: Build
       id: build
       shell: pwsh
-      working-directory: C:\zw
+      working-directory: ${{ env.ZELIUM_ROOT }}
       env:
         ZELIUM_ARCH: ${{ inputs.arch }}
         ZELIUM_PROFILE: ${{ inputs.profile }}
@@ -196,13 +197,16 @@ runs:
     - name: Pack the tree
       if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
       shell: pwsh
-      working-directory: C:\zw\helium-windows\build
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
       run: |
         Remove-Item -Recurse -Force download_cache -ErrorAction SilentlyContinue
+        $drive = (Split-Path -Qualifier $env:ZELIUM_ROOT).TrimEnd(':')
+        function Get-FreeGB { [math]::Round((Get-PSDrive $drive).Free / 1GB, 1) }
+        Write-Host "${drive}: $(Get-FreeGB) GB free before packing"
         # -mtc keeps the timestamps ninja compares; -mx=1 because CPU time is the bottleneck.
         7z a -tzip tree.zip src -mx=1 -mtc=on -bso0 -bsp0
         if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
-        Write-Host "tree.zip: $([math]::Round((Get-Item tree.zip).Length / 1GB, 1)) GB"
+        Write-Host "tree.zip: $([math]::Round((Get-Item tree.zip).Length / 1GB, 1)) GB, ${drive}: $(Get-FreeGB) GB left"
 
     - name: Upload the tree
       id: upload
@@ -211,7 +215,7 @@ runs:
       uses: actions/upload-artifact@v4
       with:
         name: zelium-tree-${{ inputs.arch }}
-        path: C:\zw\helium-windows\build\tree.zip
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\tree.zip
         if-no-files-found: error
         retention-days: 1
         compression-level: 0
@@ -222,7 +226,7 @@ runs:
       uses: actions/upload-artifact@v4
       with:
         name: zelium-tree-${{ inputs.arch }}
-        path: C:\zw\helium-windows\build\tree.zip
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\tree.zip
         if-no-files-found: error
         retention-days: 1
         compression-level: 0

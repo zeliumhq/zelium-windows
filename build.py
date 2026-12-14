@@ -41,6 +41,11 @@ TARGETS = ('chrome', 'setup', 'mini_installer')
 # Which zelium commit the tree holds, so a later stage never mixes in another one.
 _REVISION_STAMP = SOURCE_TREE / '.zelium-revision'
 
+# Where the tree was prepared. siso's state and some depfiles hold absolute paths, so a tree that
+# a later stage unpacks somewhere else (another drive, see prepare-environment) rebuilds nearly
+# everything.
+_PATH_STAMP = SOURCE_TREE / '.zelium-path'
+
 
 def zelium_revision(zelium_dir):
     """The zelium commit being built: ZELIUM_REVISION, else the checkout's HEAD"""
@@ -111,6 +116,7 @@ def prepare_source(args, revision):
     source.copy_resources()
     remoteexec.configure()
     _REVISION_STAMP.write_text(revision + '\n', encoding='utf-8')
+    _PATH_STAMP.write_text(f'{SOURCE_TREE}\n', encoding='utf-8')
 
 
 def default_jobs():
@@ -149,6 +155,11 @@ def main():
         built = _REVISION_STAMP.read_text(encoding='utf-8').strip()
         if revision not in ('unknown', built):
             sys.exit(f'The tree has zelium {built}, this checkout is {revision}')
+    if args.ci and _PATH_STAMP.is_file():
+        prepared = _PATH_STAMP.read_text(encoding='utf-8').strip()
+        if prepared != str(SOURCE_TREE):
+            print(f'::warning::The tree was prepared in {prepared} and continues in {SOURCE_TREE}; '
+                  'siso will rebuild most of it', flush=True)
 
     if not args.ci or not OUT_DIR.exists():
         # Before OUT_DIR exists: a later CI stage takes an existing OUT_DIR as configured.

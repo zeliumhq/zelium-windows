@@ -95,7 +95,13 @@ debug symbols (zelium publishes none), which keeps the PDB of `chrome.dll` small
   should finish in one or two stages for about the same price per build, with no tree to hand on.
 - **A public repository** gets 4 cores and 16 GB for free, with public logs and artifacts.
 - **A self-hosted runner**: pass a JSON array of its labels in `runner` and raise `job-minutes`
-  (one stage then does the whole build). Its `C:` drive needs about 150 GB free.
+  (one stage then does the whole build). It builds in `\zw` on its fixed drive with the most free
+  space, which needs about 150 GB, unless the runner's environment sets `ZELIUM_ROOT`.
+
+Each stage builds in `\zw` on the runner's fixed drive with the most free space: on
+`windows-2025`, `D:` with about 220 GB, while `C:` has about 25 GB left after setup. Only when no
+drive has 130 GB free does a GitHub-hosted stage first remove toolchains the build does not use
+(Android, Haskell, MSYS2, databases, most of the tool cache) from `C:`.
 
 The tree artifact is billed by the hour while it exists (a day at most).
 

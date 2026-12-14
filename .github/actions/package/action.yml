@@ -84,7 +84,7 @@ runs:
     - name: Package
       id: package
       shell: pwsh
-      working-directory: C:\zw
+      working-directory: ${{ env.ZELIUM_ROOT }}
       env:
         AZURE_TENANT_ID: ${{ inputs.azure-tenant-id }}
         AZURE_CLIENT_ID: ${{ inputs.azure-client-id }}
