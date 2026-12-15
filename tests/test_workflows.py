@@ -7,8 +7,12 @@
 """
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,6 +25,7 @@ from tools import gen_build_steps  # noqa: E402
 GITHUB_DIR = ROOT_DIR / '.github'
 MAIN_YML = GITHUB_DIR / 'workflows' / 'main.yml'
 BUILD_STEPS_YML = GITHUB_DIR / 'workflows' / 'build-steps.yml'
+STAGE_DIR = GITHUB_DIR / 'actions' / 'stage'
 
 RUN_KEY = re.compile(r'^(?P<indent> *)(?P<item>- )?run: ?(?P<value>.*)$')
 
@@ -131,8 +136,6 @@ class CacheJobTest(unittest.TestCase):
         bash = Path('/bin/bash')
         if not bash.exists():
             self.skipTest('no bash')
-        # pylint: disable=import-outside-toplevel
-        import subprocess
         job = next(iter(self.cache_jobs.values()))
         script = [block for _, block in run_blocks(job) if 'push-manifest' in block][0]
         script = script[:script.index('pki=')]
@@ -149,6 +152,91 @@ class CacheJobTest(unittest.TestCase):
                                         text=True,
                                         check=True)
                 self.assertEqual(result.stdout.splitlines(), [f'::add-mask::{m}' for m in masks])
+
+
+def steps(text):
+    """The steps of an action or job by name, each as its text"""
+    found = {}
+    for block in re.split(r'\n(?=    - name: )', text)[1:]:
+        found[block.split('\n', 1)[0].split('- name: ', 1)[1].strip()] = block
+    return found
+
+
+class CacheProxyStepsTest(unittest.TestCase):
+    """The stage's proxy is started in one step and serves siso in a later one"""
+
+    def setUp(self):
+        self.steps = steps((STAGE_DIR / 'action.yml').read_text())
+        self.order = list(self.steps)
+
+    def test_checked_before_the_build(self):
+        names = ('Start the cache proxy', 'Remove the cache credentials', 'Check the cache proxy',
+                 'Build', 'Stop the cache proxy')
+        self.assertEqual([self.order.index(name) for name in names],
+                         sorted(self.order.index(name) for name in names))
+        check = self.steps['Check the cache proxy']
+        self.assertIn("if: steps.cache-start.outcome == 'success'", check)
+        self.assertIn('Assert-ProxyServing', check)
+
+    def test_credentials_stay_in_the_start_step(self):
+        for name, step in self.steps.items():
+            with self.subTest(step=name):
+                if name == 'Start the cache proxy':
+                    self.assertIn('ZELIUM_CACHE_CLIENT_KEY:', step)
+                else:
+                    self.assertNotIn('ZELIUM_CACHE_', step)
+                    self.assertNotIn('inputs.cache-client-key', step)
+
+
+@unittest.skipUnless(shutil.which('pwsh'), 'no pwsh')
+class CacheProxyScriptTest(unittest.TestCase):
+    """remote-cache.ps1 and detached-process.cs, run with pwsh (Windows' process calls aside)"""
+
+    def pwsh(self, script, env=None):
+        with tempfile.TemporaryDirectory() as temp:
+            environ = {**os.environ, 'RUNNER_TEMP': temp, **(env or {})}
+            return subprocess.run([
+                'pwsh', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+                f". '{STAGE_DIR / 'remote-cache.ps1'}'\n{script}"
+            ],
+                                  env=environ,
+                                  capture_output=True,
+                                  text=True,
+                                  check=False,
+                                  timeout=120)
+
+    def test_detached_process_compiles(self):
+        result = self.pwsh(
+            'Initialize-DetachedProcess; [ZeliumDetachedProcess]::Start.OverloadDefinitions')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('static System.Diagnostics.Process Start(', result.stdout)
+
+    def test_proxy_environment_has_no_secrets(self):
+        secrets = {
+            'GH_TOKEN': 'gh-secret',
+            'GITHUB_TOKEN': 'github-secret',
+            'ZELIUM_CACHE_ENDPOINT': 'grpcs://cache.example:443',
+            'ZELIUM_CACHE_CA_CERT': 'ca-secret',
+            'ZELIUM_CACHE_CLIENT_CERT': 'cert-secret',
+            'ZELIUM_CACHE_CLIENT_KEY': 'key-secret',
+            'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'oidc-secret',
+        }
+        result = self.pwsh('Get-ProxyEnvironment', {
+            **secrets, 'RUNNER_TRACKING_ID': 'github_tracking', 'ZELIUM_ROOT': 'D:\\zw'
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn('RUNNER_TRACKING_ID=github_tracking', lines)
+        self.assertIn('ZELIUM_ROOT=D:\\zw', lines)
+        for name, value in secrets.items():
+            with self.subTest(name=name):
+                self.assertFalse([line for line in lines if line.startswith(f'{name}=')])
+                self.assertNotIn(value, result.stdout)
+
+    def test_check_fails_at_once_without_a_proxy(self):
+        result = self.pwsh('Assert-ProxyServing')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no longer serves on 127.0.0.1:9092', result.stdout + result.stderr)
 
 
 class RunScriptTest(unittest.TestCase):

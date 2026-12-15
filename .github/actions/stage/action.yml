@@ -246,6 +246,16 @@ runs:
         . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
         Remove-CacheCredentials
 
+    # The proxy must outlive the step that started it, which the runner's cleanup after a step
+    # once killed (see detached-process.cs). Should it not have, the stage fails here, and not ten
+    # minutes into the build, when siso first connects.
+    - name: Check the cache proxy
+      if: steps.cache-start.outcome == 'success'
+      shell: pwsh
+      run: |
+        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
+        Assert-ProxyServing
+
     - name: Build
       id: build
       shell: pwsh
