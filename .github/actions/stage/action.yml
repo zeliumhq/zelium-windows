@@ -193,6 +193,9 @@ runs:
         "finished=$("$finished".ToLower())" >> $env:GITHUB_OUTPUT
         "package-here=$("$packageHere".ToLower())" >> $env:GITHUB_OUTPUT
         Write-Host "finished: $finished, package here: $packageHere, $([math]::Round($elapsed / 60)) minutes into the job"
+        # $LASTEXITCODE still holds build.py's 42, which the runner's closing `exit $LASTEXITCODE`
+        # would turn into a failed step, skipping the packing below.
+        exit 0
 
     - name: Pack the tree
       if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
@@ -203,7 +206,9 @@ runs:
         $drive = (Split-Path -Qualifier $env:ZELIUM_ROOT).TrimEnd(':')
         function Get-FreeGB { [math]::Round((Get-PSDrive $drive).Free / 1GB, 1) }
         Write-Host "${drive}: $(Get-FreeGB) GB free before packing"
-        # -mtc keeps the timestamps ninja compares; -mx=1 because CPU time is the bottleneck.
+        # -mtc=on stores NTFS timestamps (100 ns), which 7z x restores: siso compares each file's
+        # mtime exactly with .siso_fs_state and .siso_deps and rebuilds what differs. -mx=1 because
+        # CPU time is the bottleneck.
         7z a -tzip tree.zip src -mx=1 -mtc=on -bso0 -bsp0
         if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
         Write-Host "tree.zip: $([math]::Round((Get-Item tree.zip).Length / 1GB, 1)) GB, ${drive}: $(Get-FreeGB) GB left"

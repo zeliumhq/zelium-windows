@@ -10,7 +10,7 @@ added after Helium's patches and before Helium's substitutions, then builds the 
     python build.py [--profile official|fast] [--zelium DIR] [-j N] [--arm]
 
 In CI (--ci START), a run stops before the job's time is up and exits with 42; the next stage
-continues in the same tree (see .github/actions/stage).
+continues in the same tree (see .github/actions/stage and zelium_windows/stage.py).
 """
 
 import argparse
@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Puts helium-windows and helium-chromium/utils on sys.path.
 import zelium_windows  # pylint: disable=unused-import
-from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, strings
+from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, stage, strings
 
 # pylint: disable=wrong-import-order
 from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
@@ -173,15 +173,19 @@ def main():
     if not args.ci or not (OUT_DIR / 'build.ninja').exists():
         gn.gen()
 
-    timeout = None
-    if args.ci:
-        timeout = int(_CI_STAGE_SECONDS - (int(time.time()) - args.ci))
-        print(f'{timeout} seconds left for the build in this stage', flush=True)
-        if timeout <= 0:
-            sys.exit(42)
-
     jobs = args.thread_count or os.environ.get('ZELIUM_BUILD_JOBS') or default_jobs()
-    gn.autoninja(TARGETS, str(jobs) if jobs else None, timeout)
+    jobs = str(jobs) if jobs else None
+    if not args.ci:
+        gn.autoninja(TARGETS, jobs)
+        return
+
+    timeout = int(_CI_STAGE_SECONDS - (int(time.time()) - args.ci))
+    print(f'{timeout} seconds left for the build in this stage; siso state: '
+          f'{stage.describe_state()}', flush=True)
+    if timeout <= 0:
+        sys.exit(42)
+    # Not gn.autoninja(..., timeout): its stop cuts siso short of saving its state (see stage.py).
+    stage.autoninja(TARGETS, jobs, timeout)
 
 
 if __name__ == '__main__':

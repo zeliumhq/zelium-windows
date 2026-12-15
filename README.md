@@ -54,7 +54,9 @@ for Windows itself.
 compiling: the Helium alignment, zelium's `scripts/check_patches.py`, and every patch against the
 real Windows sources (`tools/patch_check.py`, which streams only the files the patches touch out
 of the published archives). Then each Windows stage builds until its job's time is nearly up and
-hands the tree (tens of GB, zipped) to the next as an artifact. The stage that finishes packages
+hands the tree (tens of GB, zipped) to the next as an artifact. At that deadline `build.py`
+interrupts siso once and waits for it to save its state (`.siso_fs_state`), so the next stage
+builds only what is left (`zelium_windows/stage.py`). The stage that finishes packages
 if it has an hour left; otherwise a last job does. Once packaged, the tree artifact is deleted.
 
 Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runner`, `job-minutes`,
