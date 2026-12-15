@@ -13,9 +13,12 @@ published sha256):
   2. helium-windows' series
   3. zelium's series with --fuzz=0, then zelium's chromium/ files
   4. this repository's Windows-only series with --fuzz=0
-  5. Helium's domain substitution of the files above and Helium's translations over every .grd,
-     .grdp and .xtb file (zelium_windows/strings.py says why without the name substitution).
-     zelium's own Linux build runs neither, so this is where they meet zelium's changes.
+  5. Helium's domain substitution of the files above, then zelium's scripts/apply_i18n.py over
+     every .grd, .grdp and .xtb file, as build.py runs them (zelium_windows/strings.py), and a
+     check that every .xtb file listed by a .grd that the patches and overlays touch is there
+     (zelium_strings.grd's are written by apply_i18n.py): grit stops the build at the first one
+     that is missing. zelium's own Linux build runs no domain substitution, so this is where it
+     meets zelium's changes.
 
 Nothing is compiled. It needs Python 3.10+, zstd and GNU patch on PATH. A download that breaks
 off or comes out wrong is read again (zelium_windows/retry.py).
@@ -395,13 +398,25 @@ def fetch(tree, wanted, cache):
             raise ValueError(f'[{section}] {filename}: patches touch it, but it is no tar or zip')
 
 
-def check_strings(tree, temp):
-    """The Windows build's string rewrites: domain substitution of the files here, translations"""
+def check_strings(tree, temp, zelium_dir, grds):
+    """The Windows build's string rewrites: domain substitution of the files here, translations.
+
+    Returns how many files the domain substitution went over. Exits when one of grds lists an
+    .xtb file that the tree does not have."""
     present = [line for line in strings.DOMAIN_FILES.read_text().splitlines()
                if line and (tree / line).is_file()]
     domain_files = Path(temp) / 'domain_substitution.list'
     domain_files.write_text('\n'.join(present) + '\n')
-    strings.substitute(tree, domain_files)
+    try:
+        strings.substitute(tree, zelium_dir, domain_files)
+    except strings.TranslationError as exc:
+        sys.exit(f'FAILED: {exc}')
+
+    missing = strings.missing_translations(tree, grds)
+    for grd, xtb in missing:
+        print(f'{grd} lists {xtb}, which is not there', flush=True)
+    if missing:
+        sys.exit(f'FAILED: {len(missing)} translation files missing; grit would stop the build')
     return len(present)
 
 
@@ -449,9 +464,14 @@ def main():
               'Windows-only with --fuzz=0)', flush=True)
 
         if args.strings:
-            domains = check_strings(tree, temp)
-            print(f'OK: domain substitution ({domains} files) and translations went through',
-                  flush=True)
+            # The .grd files of Chromium that no patch touches have their translations in the
+            # archives, or are not built for Windows (Android's, iOS's, test data).
+            grds = sorted(path for path in wanted.paths
+                          if path.endswith('.grd') and (tree / path).is_file())
+            domains = check_strings(tree, temp, zelium_dir, grds)
+            print(f'OK: domain substitution ({domains} files) and translations went through; '
+                  f'the {len(grds)} .grd files that patches and overlays touch have every .xtb '
+                  'file they list', flush=True)
 
 
 if __name__ == '__main__':

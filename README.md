@@ -17,7 +17,8 @@ helium-chromium; a helium-windows commit on another one is not used, however new
 3. zelium's `patches/series` with `--fuzz=0`, then zelium's `chromium/` files
 4. this repository's `patches/series` with `--fuzz=0` (Windows-only zelium patches), then its
    `chromium/` files if there are any
-5. Helium's domain substitution and translations, but not its name substitution
+5. Helium's domain substitution, not its name substitution, and the translations of Helium and
+   zelium written by zelium's `scripts/apply_i18n.py`, as on Linux
    ([zelium_windows/strings.py](zelium_windows/strings.py) says why)
 6. helium-windows' version, resources and GN args, with Helium's updater left off
 7. `autoninja chrome setup mini_installer`

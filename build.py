@@ -115,8 +115,12 @@ def prepare_source(args, revision):
 
     if remoteexec.enabled():
         remoteexec.fetch_linux_clang()
-    # helium-windows' source.substitute() without the name substitution (zelium_windows/strings.py).
-    strings.substitute(SOURCE_TREE)
+    # helium-windows' source.substitute() without the name substitution, and with zelium's
+    # translations (zelium_windows/strings.py).
+    try:
+        strings.substitute(SOURCE_TREE, args.zelium)
+    except strings.TranslationError as error:
+        sys.exit(f'error: {error}')
     source.set_version()
     source.copy_resources()
     remoteexec.configure()
