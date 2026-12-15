@@ -201,17 +201,31 @@ runs:
       if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      env:
+        PYTHONPATH: ${{ env.ZELIUM_ROOT }}
       run: |
         Remove-Item -Recurse -Force download_cache -ErrorAction SilentlyContinue
         $drive = (Split-Path -Qualifier $env:ZELIUM_ROOT).TrimEnd(':')
         function Get-FreeGB { [math]::Round((Get-PSDrive $drive).Free / 1GB, 1) }
         Write-Host "${drive}: $(Get-FreeGB) GB free before packing"
+        # Symbolic links from the Chromium tarballs that point at a directory or at nothing, which
+        # 7z cannot pack (see zelium_windows/tree.py). Should this fail, 7z warns of the same links.
+        python -m zelium_windows.tree src
+        if ($LASTEXITCODE) { Write-Host "::warning::Could not remove the links 7z cannot read: $LASTEXITCODE" }
         # -mtc=on stores NTFS timestamps (100 ns), which 7z x restores: siso compares each file's
         # mtime exactly with .siso_fs_state and .siso_deps and rebuilds what differs. -mx=1 because
         # CPU time is the bottleneck.
         7z a -tzip tree.zip src -mx=1 -mtc=on -bso0 -bsp0
-        if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
+        # 1 is 7-Zip's warning: the files it could not read (listed above) are left out and the
+        # archive is complete without them. The next stage is better off with that tree than with
+        # none. Fatal errors, such as a full disk, exit with 2 or more.
+        if ($LASTEXITCODE -eq 1) {
+          Write-Host '::warning::7z could not read some files of the tree (listed above); the next stage goes without them'
+        } elseif ($LASTEXITCODE) {
+          throw "7z failed: $LASTEXITCODE"
+        }
         Write-Host "tree.zip: $([math]::Round((Get-Item tree.zip).Length / 1GB, 1)) GB, ${drive}: $(Get-FreeGB) GB left"
+        exit 0
 
     - name: Upload the tree
       id: upload
