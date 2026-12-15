@@ -34,7 +34,7 @@ import helium_version  # helium-chromium/utils
 from scripts import SOURCE_TREE, release  # helium-windows
 from scripts.installer import VMP_SIGNATURES, get_target_cpu, portable_files  # helium-windows
 
-from . import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR
+from . import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR, retry
 
 PRODUCT = 'Zelium'
 PROJECT_URL = 'https://github.com/zeliumhq/zelium'
@@ -69,6 +69,12 @@ def install_subdir():
             raise ValueError(f'{constant} not found in {_INSTALL_MODES}')
         names.append(match[1])
     return '\\'.join(name for name in names if name)
+
+
+def _run_online(command, what):
+    """Runs a command that uses a service on the network, again when it fails"""
+    retry.call(lambda: subprocess.run(command, check=True), what,
+               errors=(subprocess.CalledProcessError,))
 
 
 def _seven_zip():
@@ -175,12 +181,13 @@ class Signer:
     def sign(self, files, description, work):
         files = [str(f) for f in files]
         for start in range(0, len(files), 32):
-            subprocess.run([
+            # The timestamp server and Azure's signing service fail now and then. Signing a file
+            # again replaces its signature.
+            _run_online([
                 str(self.signtool), 'sign', '/fd', 'SHA256', '/tr', self.timestamp, '/td',
                 'SHA256', *self._credentials(work), '/d', description, '/du', PROJECT_URL,
                 *files[start:start + 32]
-            ],
-                           check=True)
+            ], 'signtool sign')
         if os.environ.get('WINDOWS_SIGN_VERIFY', '1') != '0':
             # /pa: Authenticode policy; /tw warns on a missing timestamp, and check=True fails
             # on warnings (2) as on errors (1).
@@ -228,9 +235,10 @@ def _vmp_sign_staged(work):
     portable = work / 'portable'
     payload_dll, = (work / 'payload/Helium-bin').glob('*/chrome.dll')
     evs = (sys.executable, '-m', 'castlabs_evs.vmp', '-n', 'sign')
-    subprocess.run([*evs, '--intermediate', str(portable / 'chrome.dll')], check=True)
-    subprocess.run([*evs, str(portable / 'chrome.exe'), str(portable / 'chrome.exe.sig')],
-                   check=True)
+    # castlabs' service; a second run keeps a signature the first one wrote.
+    _run_online([*evs, '--intermediate', str(portable / 'chrome.dll')], 'VMP signing')
+    _run_online([*evs, str(portable / 'chrome.exe'), str(portable / 'chrome.exe.sig')],
+                'VMP signing')
     for name in VMP_SIGNATURES:
         shutil.copy2(portable / name, payload_dll.parent / name)
 

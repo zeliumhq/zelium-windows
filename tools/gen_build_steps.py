@@ -175,11 +175,20 @@ def tail_jobs(stages):
           GH_TOKEN: ${{{{ github.token }}}}
           NAME: zelium-tree-${{{{ inputs.arch }}}}
         run: |
-          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$NAME" \\
-            --jq '.artifacts[].id')
-          for id in $ids; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
-            echo "Deleted artifact $id ($NAME)"
+          # Listing again after a failure finds only what is left to delete.
+          delete() {{
+            local run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            ids=$(gh api "$run/artifacts?name=$NAME" --jq '.artifacts[].id') || return
+            for id in $ids; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || return
+              echo "Deleted artifact $id ($NAME)"
+            done
+          }}
+          for attempt in 1 2 3 4; do
+            delete && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Deleting the tree artifact failed (attempt $attempt of 4); retrying"
+            sleep $((15 * attempt))
           done
 '''
     return text

@@ -174,12 +174,21 @@ jobs:
           cat dist/*SHA256SUMS* > SHA256SUMS.txt
           rm dist/*SHA256SUMS*
           notes="Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION."
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/* SHA256SUMS.txt
-          else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-              --title "Zelium $TAG" --notes "$notes" dist/* SHA256SUMS.txt
-          fi
+          publish() {
+            if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/* SHA256SUMS.txt
+            else
+              gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+                --title "Zelium $TAG" --notes "$notes" dist/* SHA256SUMS.txt
+            fi
+          }
+          # A release created before an upload failed is found the next time.
+          for attempt in 1 2 3 4; do
+            publish && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
       - name: Publish to zelium's dev pre-release
         if: inputs.release-to == 'zelium-dev'
@@ -198,4 +207,10 @@ jobs:
           done
           [ ${#files[@]} -gt 0 ] || { echo "::error::no packages"; exit 1; }
           sha256sum "${files[@]}" > zelium-dev-windows-SHA256SUMS.txt
-          gh release upload dev -R zeliumhq/zelium --clobber "${files[@]}" zelium-dev-windows-SHA256SUMS.txt
+          for attempt in 1 2 3 4; do
+            gh release upload dev -R zeliumhq/zelium --clobber "${files[@]}" \
+              zelium-dev-windows-SHA256SUMS.txt && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Uploading to the dev release failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done

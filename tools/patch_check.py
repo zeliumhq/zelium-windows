@@ -17,13 +17,15 @@ published sha256):
      .grdp and .xtb file (zelium_windows/strings.py says why without the name substitution).
      zelium's own Linux build runs neither, so this is where they meet zelium's changes.
 
-Nothing is compiled. It needs Python 3.10+, zstd and GNU patch on PATH.
+Nothing is compiled. It needs Python 3.10+, zstd and GNU patch on PATH. A download that breaks
+off or comes out wrong is read again (zelium_windows/retry.py).
 
     tools/patch_check.py [--zelium DIR] [--cache DIR] [--keep DIR] [--no-strings]
 """
 
 import argparse
 import hashlib
+import lzma
 import os
 import shutil
 import subprocess
@@ -33,13 +35,14 @@ import tempfile
 import threading
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # pylint: disable=wrong-import-position
 from zelium_windows import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR, WINDOWS_PATCHES, ZELIUM_DIR
-from zelium_windows import strings
+from zelium_windows import retry, strings
 from zelium_windows.patching import PatchError, apply_zelium, read_series, touched_files
 
 import downloads  # helium-chromium/utils
@@ -94,9 +97,31 @@ def touched_paths(zelium_dir):
     return files
 
 
+class StreamError(RuntimeError):
+    """A download that broke off or came out wrong; another attempt may get it whole"""
+
+
+# What another attempt at a download may get past.
+_RETRY_ERRORS = retry.NETWORK_ERRORS + (StreamError,)
+# What a decompressor or tarfile raises on a stream that ends early or is damaged.
+_ARCHIVE_ERRORS = (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError)
+
+
 def _open(url):
     request = urllib.request.Request(url, headers={'User-Agent': _USER_AGENT})
     return urllib.request.urlopen(request, timeout=120)  # pylint: disable=consider-using-with
+
+
+def _content_length(response):
+    """The length the server announced, or None"""
+    length = response.headers.get('Content-Length')
+    return int(length) if length and length.isdigit() else None
+
+
+def _read_text(url):
+    # read() of the whole body raises IncompleteRead when it is shorter than announced.
+    with _open(url) as response:
+        return response.read().decode()
 
 
 def expected_sha256(props):
@@ -106,31 +131,40 @@ def expected_sha256(props):
     if 'hash_url' in hashes:
         _kind, name, url = hashes['hash_url']
         archive = name.removesuffix('.hashes')
-        with _open(url) as response:
-            for line in response.read().decode().splitlines():
-                parts = line.split()
-                if len(parts) == 3 and parts[0] == 'sha256' and parts[2] == archive:
-                    return parts[1].lower()
+        text = retry.call(lambda: _read_text(url), f'Fetching {url}')
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == 'sha256' and parts[2] == archive:
+                return parts[1].lower()
         raise ValueError(f'no sha256 for {archive} in {url}')
     return None
 
 
 class _Feeder(threading.Thread):
-    """Copies a download into a pipe, hashing it (and keeping a copy when given a file)"""
+    """Copies a download into a pipe, hashing it (and keeping a copy when given a file)
 
-    def __init__(self, source, sink, keep=None):
+    read(n) of an HTTP response ends quietly when the connection drops, so the bytes received
+    are checked against the announced length.
+    """
+
+    def __init__(self, source, sink, keep=None, length=None):
         super().__init__(daemon=True)
-        self.source, self.sink, self.keep = source, sink, keep
+        self.source, self.sink, self.keep, self.length = source, sink, keep, length
         self.digest = hashlib.sha256()
+        self.received = 0
         self.error = None
 
     def run(self):
         try:
             while chunk := self.source.read(_CHUNK):
                 self.digest.update(chunk)
+                self.received += len(chunk)
                 if self.keep:
                     self.keep.write(chunk)
                 self.sink.write(chunk)
+            if self.length is not None and self.received != self.length:
+                raise StreamError(f'the download broke off after {self.received} of '
+                                  f'{self.length} bytes')
         except Exception as exc:  # pylint: disable=broad-except
             self.error = exc
         finally:
@@ -162,32 +196,7 @@ def _write_member(tar, member, target):
     target.chmod(member.mode & 0o777 | 0o600)
 
 
-def extract_tar(url, filename, strip, output, wanted, tree, sha256, cache):
-    """Streams a tar archive and extracts the wanted members under tree/output"""
-    cached = cache / filename if cache else None
-    keep = None
-    if cached and cached.is_file():
-        print(f'Reading {cached}', flush=True)
-        source = open(cached, 'rb')  # pylint: disable=consider-using-with
-    else:
-        print(f'Streaming {url}', flush=True)
-        source = _open(url)
-        if cached:
-            keep = open(str(cached) + '.part', 'wb')  # pylint: disable=consider-using-with
-
-    decompress = None
-    if filename.endswith('.zst'):
-        decompress = subprocess.Popen(['zstd', '-dc', '-q'], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE)
-        feeder = _Feeder(source, decompress.stdin, keep)
-        stream = decompress.stdout
-    else:
-        # tarfile decompresses gzip and xz itself ('r|*').
-        read_fd, write_fd = os.pipe()
-        stream = os.fdopen(read_fd, 'rb')
-        feeder = _Feeder(source, os.fdopen(write_fd, 'wb'), keep)
-    feeder.start()
-
+def _extract_members(stream, strip, output, wanted, tree):
     found = set()
     with tarfile.open(fileobj=stream, mode='r|*') as tar:
         for member in tar:
@@ -195,22 +204,158 @@ def extract_tar(url, filename, strip, output, wanted, tree, sha256, cache):
             if rel in wanted and (member.isfile() or member.issym()):
                 _write_member(tar, member, tree / rel)
                 found.add(rel)
-    # Read what tarfile left (the end-of-archive padding), so the hash covers all of it.
-    while stream.read(_CHUNK):
-        pass
-    feeder.join()
-    if decompress and decompress.wait():
-        raise RuntimeError(f'zstd failed on {filename}')
-    source.close()
-    if keep:
-        keep.close()
-    if feeder.error:
-        raise feeder.error
-    actual = feeder.digest.hexdigest()
-    if sha256 and actual != sha256:
-        raise ValueError(f'{filename}: sha256 {actual}, expected {sha256}')
-    if keep:
-        Path(str(cached) + '.part').rename(cached)
+    return found
+
+
+class _TarStream:
+    """A download, or its cached copy, piped through zstd when it is compressed so, for tarfile"""
+
+    def __init__(self, filename, source, keep, length):
+        self.filename = filename
+        self.decompress = None
+        if filename.endswith('.zst'):
+            self.decompress = subprocess.Popen(  # pylint: disable=consider-using-with
+                ['zstd', '-dc', '-q'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.feeder = _Feeder(source, self.decompress.stdin, keep, length)
+            self.stream = self.decompress.stdout
+        else:
+            # tarfile decompresses gzip and xz itself ('r|*').
+            read_fd, write_fd = os.pipe()
+            self.stream = os.fdopen(read_fd, 'rb')
+            self.feeder = _Feeder(source, os.fdopen(write_fd, 'wb'), keep, length)
+        self.feeder.start()
+
+    def failure(self, error):
+        """The StreamError for an archive tarfile could not read, naming what broke it"""
+        # A download that breaks off cuts the archive short; zstd fails on it, tarfile after.
+        cause = self.feeder.error
+        if cause is None or isinstance(cause, BrokenPipeError):
+            code = None
+            if self.decompress:
+                try:
+                    code = self.decompress.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            cause = f'zstd exited with {code}' if code else error
+        return StreamError(f'{self.filename}: {cause}')
+
+    def finish(self, sha256):
+        """Waits for the end of the stream and checks it: whole, decompressed, as published"""
+        # Read what tarfile left (the end-of-archive padding), so the hash covers all of it.
+        while self.stream.read(_CHUNK):
+            pass
+        self.feeder.join()
+        if self.feeder.error:
+            raise StreamError(f'{self.filename}: {self.feeder.error}') from self.feeder.error
+        if self.decompress and self.decompress.wait():
+            raise StreamError(f'{self.filename}: zstd exited with {self.decompress.returncode}')
+        actual = self.feeder.digest.hexdigest()
+        if sha256 and actual != sha256:
+            raise StreamError(f'{self.filename}: sha256 {actual}, expected {sha256}')
+
+    def close(self):
+        """Stops what still runs after a failure: zstd, and the feeder writing into it"""
+        if self.decompress and self.decompress.poll() is None:
+            self.decompress.kill()
+            self.decompress.wait()
+        self.stream.close()
+        self.feeder.join(timeout=30)
+
+
+def _extract_tar_once(url, filename, strip, output, wanted, tree, sha256, cache):
+    cached = cache / filename if cache else None
+    partial = Path(f'{cached}.part') if cached else None
+    from_cache = bool(cached and cached.is_file())
+    keep = None
+    if from_cache:
+        print(f'Reading {cached}', flush=True)
+        source, length = open(cached, 'rb'), None  # pylint: disable=consider-using-with
+    else:
+        print(f'Streaming {url}', flush=True)
+        source = _open(url)
+        length = _content_length(source)
+        if cached:
+            keep = open(partial, 'wb')  # pylint: disable=consider-using-with
+
+    tar_stream = None
+    damaged = False
+    try:
+        tar_stream = _TarStream(filename, source, keep, length)
+        try:
+            found = _extract_members(tar_stream.stream, strip, output, wanted, tree)
+        except _ARCHIVE_ERRORS as error:
+            raise tar_stream.failure(error) from error
+        tar_stream.finish(sha256)
+        if keep:
+            keep.close()
+            partial.rename(cached)
+        print(f'  {len(found)} files from {filename} '
+              f'(sha256 {"ok" if sha256 else "not published"})', flush=True)
+        return found
+    except Exception:
+        damaged = True
+        raise
+    finally:
+        if tar_stream:
+            tar_stream.close()
+        source.close()
+        if keep:
+            keep.close()
+        if partial:
+            partial.unlink(missing_ok=True)
+        if damaged and from_cache:
+            # The next attempt downloads it again.
+            cached.unlink(missing_ok=True)
+
+
+def extract_tar(url, filename, strip, output, wanted, tree, sha256, cache):
+    """Streams a tar archive and extracts the wanted members under tree/output
+
+    A stream that breaks off is read again from the start; the members extracted already are
+    written again.
+    """
+    return retry.call(
+        lambda: _extract_tar_once(url, filename, strip, output, wanted, tree, sha256, cache),
+        f'Reading {filename}', errors=_RETRY_ERRORS)
+
+
+def _download(url, path):
+    """Downloads url to path, by way of a .part file, so that a broken transfer leaves none"""
+    partial = path.with_name(path.name + '.part')
+    try:
+        with _open(url) as response, open(partial, 'wb') as out:
+            length = _content_length(response)
+            shutil.copyfileobj(response, out, _CHUNK)
+        received = partial.stat().st_size
+        if length is not None and received != length:
+            raise StreamError(f'{url}: the download broke off after {received} of {length} bytes')
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _extract_zip_once(url, filename, strip, output, wanted, tree, sha256, path):
+    if not path.is_file():
+        print(f'Downloading {url}', flush=True)
+        _download(url, path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if sha256 and digest != sha256:
+        # An error page or a damaged transfer: the next attempt downloads it again.
+        path.unlink()
+        raise StreamError(f'{filename}: sha256 {digest}, expected {sha256}')
+    found = set()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                rel = _relative(info.filename, strip, output)
+                if rel in wanted and not info.is_dir():
+                    target = tree / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(archive.read(info))
+                    found.add(rel)
+    except zipfile.BadZipFile as error:
+        path.unlink()
+        raise StreamError(f'{filename}: {error}') from error
     print(f'  {len(found)} files from {filename} (sha256 {"ok" if sha256 else "not published"})',
           flush=True)
     return found
@@ -220,24 +365,9 @@ def extract_zip(url, filename, strip, output, wanted, tree, sha256, cache):
     """Downloads a zip archive and extracts the wanted members under tree/output"""
     with tempfile.TemporaryDirectory() as temp:
         path = cache / filename if cache else Path(temp) / filename
-        if not path.is_file():
-            print(f'Downloading {url}', flush=True)
-            with _open(url) as response, open(path, 'wb') as out:
-                shutil.copyfileobj(response, out, _CHUNK)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if sha256 and digest != sha256:
-            raise ValueError(f'{filename}: sha256 {digest}, expected {sha256}')
-        found = set()
-        with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
-                rel = _relative(info.filename, strip, output)
-                if rel in wanted and not info.is_dir():
-                    target = tree / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(archive.read(info))
-                    found.add(rel)
-        print(f'  {len(found)} files from {filename} (sha256 ok)', flush=True)
-        return found
+        return retry.call(
+            lambda: _extract_zip_once(url, filename, strip, output, wanted, tree, sha256, path),
+            f'Downloading {filename}', errors=_RETRY_ERRORS)
 
 
 def fetch(tree, wanted, cache):

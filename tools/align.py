@@ -28,7 +28,8 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from zelium_windows import HELIUM_WINDOWS, ZELIUM_DIR  # pylint: disable=wrong-import-position
+# pylint: disable=wrong-import-position
+from zelium_windows import HELIUM_WINDOWS, ZELIUM_DIR, retry
 
 HELIUM_LINUX_URL = 'https://github.com/imputnet/helium-linux'
 # find and bump exit with this when helium-windows has no commit on zelium's Helium yet.
@@ -42,6 +43,12 @@ def git(*args, cwd=None, check=True):
     if check and result.returncode:
         raise RuntimeError(f'git {" ".join(map(str, args))}: {result.stderr.strip()}')
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def fetch(repo, url, ref, *options):
+    """git fetch of ref from url, again when it fails (GitHub does, now and then)"""
+    retry.call(lambda: git('-C', repo, 'fetch', '-q', *options, url, ref), f'Fetching {url}',
+               errors=(RuntimeError,))
 
 
 def gitlink(repo, commit, path):
@@ -67,8 +74,7 @@ def zelium_helium_chromium(zelium_dir):
             return helium_linux, found
     with tempfile.TemporaryDirectory() as temp:
         git('init', '-q', '--bare', temp)
-        git('-C', temp, 'fetch', '-q', '--depth=1', '--filter=blob:none', HELIUM_LINUX_URL,
-            helium_linux)
+        fetch(temp, HELIUM_LINUX_URL, helium_linux, '--depth=1', '--filter=blob:none')
         return helium_linux, gitlink(temp, 'FETCH_HEAD', 'helium-chromium')
 
 
@@ -80,7 +86,7 @@ def windows_helium_chromium():
         helium_windows = git('-C', HELIUM_WINDOWS, 'rev-parse', 'HEAD')
     found = gitlink(HELIUM_WINDOWS, helium_windows, 'helium-chromium')
     if not found:
-        git('-C', HELIUM_WINDOWS, 'fetch', '-q', HELIUM_WINDOWS_URL, helium_windows)
+        fetch(HELIUM_WINDOWS, HELIUM_WINDOWS_URL, helium_windows)
         found = gitlink(HELIUM_WINDOWS, helium_windows, 'helium-chromium')
     return helium_windows, found
 
@@ -88,8 +94,8 @@ def windows_helium_chromium():
 def find_windows_commit(helium_chromium):
     """The newest commit on helium-windows' main that pins helium_chromium, or None"""
     if git('-C', HELIUM_WINDOWS, 'rev-parse', '--is-shallow-repository') == 'true':
-        git('-C', HELIUM_WINDOWS, 'fetch', '-q', '--unshallow', HELIUM_WINDOWS_URL, 'main')
-    git('-C', HELIUM_WINDOWS, 'fetch', '-q', HELIUM_WINDOWS_URL, 'main')
+        fetch(HELIUM_WINDOWS, HELIUM_WINDOWS_URL, 'main', '--unshallow')
+    fetch(HELIUM_WINDOWS, HELIUM_WINDOWS_URL, 'main')
     main = git('-C', HELIUM_WINDOWS, 'rev-parse', 'FETCH_HEAD')
     for commit in git('-C', HELIUM_WINDOWS, 'rev-list', '--first-parent', main).splitlines():
         pinned = gitlink(HELIUM_WINDOWS, commit, 'helium-chromium')

@@ -30,14 +30,46 @@ runs:
       with:
         python-version: '3.12'
 
-    # The SDK helium-windows builds with.
+    # The SDK helium-windows builds with. Every stage installs it on a fresh runner, so a CDN
+    # hiccup here would end the whole chain: Microsoft's CDN has answered with a truncated file or
+    # an error page, which Start-Process then refuses as "not a valid application". Only a whole
+    # installer that Microsoft signed is run (1.4 MB, a WiX bundle, so it takes /log).
     - name: Install Windows SDK 10.0.28000.0
       shell: pwsh
       run: |
-        if (Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um\Windows.h") { exit 0 }
-        Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2370315' -OutFile "$env:RUNNER_TEMP\winsdksetup.exe"
-        $installer = Start-Process "$env:RUNNER_TEMP\winsdksetup.exe" -ArgumentList '/quiet', '/norestart', '/features', '+' -Wait -PassThru
-        if ($installer.ExitCode -notin @(0, 3010)) { throw "Windows SDK installation failed: $($installer.ExitCode)" }
+        $header = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um\Windows.h"
+        if (Test-Path $header) { exit 0 }
+        . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
+        $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
+        $log = "$env:RUNNER_TEMP\winsdksetup.log"
+        $ProgressPreference = 'SilentlyContinue'  # the progress bar slows Invoke-WebRequest down
+
+        Invoke-WithRetry 'Downloading the Windows SDK installer' {
+          Remove-Item $setup -Force -ErrorAction SilentlyContinue
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2370315' -OutFile $setup -TimeoutSec 300
+          $size = (Get-Item $setup).Length
+          if ($size -lt 100KB) { throw "got $size bytes, not an installer" }
+          $magic = -join [char[]](Get-Content $setup -AsByteStream -TotalCount 2)
+          if ($magic -cne 'MZ') { throw 'got something other than a Windows executable' }
+          $signature = Get-AuthenticodeSignature $setup
+          if ($signature.Status -ne 'Valid') {
+            throw "its signature is $($signature.Status): $($signature.StatusMessage)"
+          }
+          $signer = $signature.SignerCertificate.Subject
+          if ($signer -notmatch '(^|, )O=Microsoft Corporation(,|$)') { throw "signed by $signer" }
+          Write-Host "winsdksetup.exe: $size bytes, signed by $signer"
+        }
+
+        # The installer downloads the SDK from the same CDN. Another run after a failure picks
+        # up what the last one left.
+        Invoke-WithRetry 'Installing the Windows SDK' -Attempts 3 -DelaySeconds 30 {
+          $installer = Start-Process $setup -ArgumentList '/quiet', '/norestart', '/features', '+', '/log', $log -Wait -PassThru
+          $code = $installer.ExitCode
+          if ($code -in @(0, 3010) -and (Test-Path $header)) { return }
+          if (Test-Path $log) { Get-Content $log -Tail 25 | Write-Host }
+          if ($code -in @(0, 3010)) { throw "the installer exited with $code, but $header is missing" }
+          throw "the installer exited with $code"
+        }
 
     # The tree and its packed copy take about 100 GB. On windows-2025, C: has about 25 GB left
     # by now and D: (the workspace drive) about 220 GB, so the build runs on the fixed drive with
@@ -128,5 +160,7 @@ runs:
     - name: Install Python packages
       shell: pwsh
       run: |
-        python -m pip install --disable-pip-version-check requests Pillow
-        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
+        Invoke-WithRetry 'Installing Python packages' {
+          python -m pip install --disable-pip-version-check requests Pillow
+        }

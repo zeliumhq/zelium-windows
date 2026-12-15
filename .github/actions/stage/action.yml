@@ -31,8 +31,25 @@ outputs:
 runs:
   using: composite
   steps:
+    # download-artifact retries a broken transfer itself, 5 seconds apart, which a longer storage
+    # outage outlasts; a stage that fails here ends the chain. As with the upload below, it gets
+    # one more try a minute later, which overwrites what the first one left.
     - name: Download the tree
+      id: download
       if: inputs.restore == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+
+    - name: Wait before downloading the tree again
+      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
+      shell: pwsh
+      run: Start-Sleep -Seconds 60
+
+    - name: Download the tree again
+      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
       uses: actions/download-artifact@v4
       with:
         name: zelium-tree-${{ inputs.arch }}

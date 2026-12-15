@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Puts helium-windows and helium-chromium/utils on sys.path.
 import zelium_windows  # pylint: disable=unused-import
-from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, stage, strings
+from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, retry, stage, strings
 
 # pylint: disable=wrong-import-order
 from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
@@ -96,6 +96,8 @@ def prepare_source(args, revision):
     SOURCE_TREE.mkdir(parents=True, exist_ok=True)
     DOWNLOAD_CACHE.mkdir(parents=True, exist_ok=True)
 
+    # The Chromium archive is 2.5 GB from a CDN that breaks off now and then.
+    retry.helium_downloads()
     source.fetch(args.tarball, args.arm, {
         ExtractorEnum.SEVENZIP: args.sevenz_path,
         ExtractorEnum.WINRAR: args.winrar_path,

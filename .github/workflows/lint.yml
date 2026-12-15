@@ -24,9 +24,21 @@ jobs:
       - name: Compile the Python scripts
         run: python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py
 
+      # download-actionlint.bash fetches the release once, with no retry of its own.
       - name: actionlint
         run: |
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          script="$RUNNER_TEMP/download-actionlint.bash"
+          for attempt in 1 2 3 4; do
+            if curl -sSfL --retry 3 --retry-all-errors -o "$script" \
+                https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash &&
+              bash "$script" 1.7.12; then
+              break
+            fi
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Downloading actionlint failed (attempt $attempt of 4); trying again"
+            rm -f actionlint
+            sleep $((15 * attempt))
+          done
           ./actionlint -color
 
   patches:
