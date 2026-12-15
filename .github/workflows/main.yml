@@ -37,6 +37,13 @@ on:
         type: choice
         options: [zelium-windows, zelium-dev]
         default: zelium-windows
+      use-cache:
+        description: >-
+          Use zelium's remote cache (when its secrets are set) for a zelium commit on zelium's main:
+          main's builds on GitHub's standard Windows runners read and write it, every other build
+          of such a commit only reads it. Any other zelium commit builds without it, as does off.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -130,9 +137,139 @@ jobs:
           ZELIUM_DIR: zelium
         run: python3 tools/patch_check.py
 
+  # zelium's remote cache (zeliumhq/zelium tools/reapi-trust-proxy): the cache server is untrusted
+  # storage, and action results come only from manifests that this repository's main signed. This
+  # job decides how the build uses it and builds the proxy, and runs no code of the zelium commit
+  # being built, so that commit cannot talk its way into a write.
+  cache:
+    name: Set up the remote cache
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      proxy-sha256-windows: ${{ steps.build-proxy.outputs.sha256-windows }}
+      proxy-sha256-linux: ${{ steps.build-proxy.outputs.sha256-linux }}
+    steps:
+      # write: this workflow runs from main on one of GitHub's standard Windows runners and builds
+      # a zelium commit on zelium's main. The cache-N jobs of build-steps.yml then sign each
+      # stage's manifest, which later builds verify as main's. read: another build of a commit on
+      # zelium's main takes main's results and adds none. off: any other zelium commit. Its code
+      # runs as the runner's administrator, beside the proxy that holds the cache's mTLS key, so
+      # it gets neither the key nor the proxy; the same goes for a commit that could not be
+      # checked.
+      - name: Choose how the build uses the cache
+        id: mode
+        env:
+          USE_CACHE: ${{ inputs.use-cache }}
+          HAS_CACHE: >-
+            ${{ secrets.ZELIUM_CACHE_ENDPOINT != '' && secrets.ZELIUM_CACHE_CA_CERT != '' &&
+            secrets.ZELIUM_CACHE_CLIENT_CERT != '' && secrets.ZELIUM_CACHE_CLIENT_KEY != '' }}
+          GH_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          REF: ${{ github.ref }}
+          RUNNER: ${{ inputs.runner }}
+          SHA: ${{ needs.prepare.outputs.zelium-sha }}
+        run: |
+          # GitHub's own Windows images, by their exact labels. A larger runner's label is a name
+          # this organization picked, which a self-hosted runner can carry too, and a JSON array
+          # of labels is a self-hosted runner: those builds only read. The cache-N jobs of
+          # build-steps.yml check the same list (HOSTED_RUNNERS in tools/gen_build_steps.py)
+          # before they sign anything.
+          case "$RUNNER" in
+            windows-2025 | windows-2022 | windows-latest | windows-11-arm) hosted=true ;;
+            *) hosted=false ;;
+          esac
+          if [ "$USE_CACHE" != true ]; then
+            mode=off why='use-cache is off'
+          elif [ "$HAS_CACHE" != true ]; then
+            mode=off why='the secrets ZELIUM_CACHE_ENDPOINT, _CA_CERT, _CLIENT_CERT and _CLIENT_KEY are not all set'
+          else
+            # "behind" or "identical": the commit is main or one of its ancestors.
+            status=
+            for attempt in 1 2 3 4; do
+              status=$(gh api "repos/zeliumhq/zelium/compare/main...$SHA?per_page=1" --jq .status) && break
+              status=
+              [ "$attempt" -lt 4 ] || break
+              echo "::warning::Comparing zelium $SHA with main failed (attempt $attempt of 4); trying again"
+              sleep $((15 * attempt))
+            done
+            case "$status" in
+              identical | behind)
+                if [ "$REF" != refs/heads/main ]; then
+                  mode=read why="this workflow runs from $REF, not from main"
+                elif [ "$hosted" != true ]; then
+                  mode=read why="the runner is not one of GitHub's standard Windows runners (windows-2025, windows-2022, windows-latest, windows-11-arm)"
+                else
+                  mode=write why="zelium $SHA is on zelium's main"
+                fi
+                ;;
+              '')
+                mode=off why="could not check whether zelium $SHA is on zelium's main"
+                echo "::warning::The cache is off for this build: $why"
+                ;;
+              *) mode=off why="zelium $SHA is not on zelium's main ($status), and its code gets no cache credentials" ;;
+            esac
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Remote cache: $mode ($why)"
+          echo "Remote cache: **$mode** ($why)" >> "$GITHUB_STEP_SUMMARY"
+
+      # From zelium's main, whatever commit is built: a branch never supplies the proxy's code.
+      - name: Check out reapi-trust-proxy
+        if: steps.mode.outputs.mode != 'off'
+        uses: actions/checkout@v4
+        with:
+          repository: zeliumhq/zelium
+          ref: main
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          path: zelium
+          sparse-checkout: tools/reapi-trust-proxy
+          persist-credentials: false
+
+      # No Actions cache: its GOCACHE holds compiled packages that go.sum does not check, and a
+      # stage job of an untrusted zelium commit can write main's cache scope.
+      - uses: actions/setup-go@v7
+        if: steps.mode.outputs.mode != 'off'
+        with:
+          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
+          cache: false
+
+      # For the Windows stages, and for Linux in the cache-N jobs that publish manifests.
+      - name: Build reapi-trust-proxy
+        id: build-proxy
+        if: steps.mode.outputs.mode != 'off'
+        working-directory: zelium/tools/reapi-trust-proxy
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          # go.sum checks what proxy.golang.org sends.
+          for attempt in 1 2 3 4; do
+            go mod download && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Downloading Go modules failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
+          out="$RUNNER_TEMP/reapi-trust-proxy"
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/reapi-trust-proxy.exe" .
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/reapi-trust-proxy" .
+          echo "reapi-trust-proxy from zeliumhq/zelium $(git rev-parse HEAD), $(go version)"
+          sha256sum "$out"/*
+          win_sha=$(sha256sum "$out/reapi-trust-proxy.exe" | awk '{print $1}')
+          linux_sha=$(sha256sum "$out/reapi-trust-proxy" | awk '{print $1}')
+          echo "sha256-windows=$win_sha" >> "$GITHUB_OUTPUT"
+          echo "sha256-linux=$linux_sha" >> "$GITHUB_OUTPUT"
+
+      # A chain of stages can take days, and "Re-run failed jobs" comes later still.
+      - uses: actions/upload-artifact@v4
+        if: steps.mode.outputs.mode != 'off'
+        with:
+          name: reapi-trust-proxy
+          path: ${{ runner.temp }}/reapi-trust-proxy/
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     name: Build ${{ matrix.arch }}
-    needs: prepare
+    needs: [prepare, cache]
     strategy:
       matrix:
         arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
@@ -140,6 +277,10 @@ jobs:
     permissions:
       contents: read
       actions: write  # deletes the tree artifact once packaged
+      # Taken only by build-steps.yml's cache-N jobs, which run none of the build's code: they
+      # sign the stages' cache manifests. The stage jobs keep contents: read.
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/build-steps.yml
     secrets: inherit
     with:
@@ -148,6 +289,9 @@ jobs:
       zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
       runs-on: ${{ needs.prepare.outputs.runs-on }}
       job-minutes: ${{ fromJSON(inputs.job-minutes) }}
+      cache: ${{ needs.cache.outputs.mode }}
+      proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
+      proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
 
   publish:
     name: Publish
@@ -156,12 +300,53 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write  # the Sigstore certificate of the packages' provenance
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: zelium-windows-*
           path: dist
           merge-multiple: true
+
+      # SLSA build provenance of every package, signed with this run's GitHub OIDC identity
+      # (main.yml at this ref) and listed at /attestations. A renamed copy (zelium-dev) has the
+      # same digest, so it verifies too.
+      - name: Attest the packages
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
+
+      - name: Write how to verify the packages
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          example='<file>'
+          for file in dist/*-installer.exe; do
+            case "$file" in
+              *-mini-installer.exe | 'dist/*-installer.exe') ;;
+              *) example=${file#dist/} && break ;;
+            esac
+          done
+          cat > verification.md << EOF
+          ## Build verification
+
+          Each installer and zip here comes with a signed [SLSA build provenance attestation](https://github.com/$GITHUB_REPOSITORY/attestations)
+          from the GitHub Actions run that built it ([run]($RUN_URL)). To check that a download
+          was built by this repository's workflow from \`$GITHUB_REF\` on a GitHub-hosted runner
+          and has not changed since, with the [GitHub CLI](https://cli.github.com):
+
+          \`\`\`
+          gh attestation verify $example \\
+            --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/main.yml@$GITHUB_REF \\
+            --source-ref $GITHUB_REF \\
+            --deny-self-hosted-runners
+          \`\`\`
+          EOF
+          cat verification.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish to this repository
         if: inputs.release-to == 'zelium-windows'
@@ -173,13 +358,17 @@ jobs:
         run: |
           cat dist/*SHA256SUMS* > SHA256SUMS.txt
           rm dist/*SHA256SUMS*
-          notes="Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION."
+          {
+            echo "Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION."
+            echo
+            cat verification.md
+          } > notes.md
           publish() {
             if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/* SHA256SUMS.txt
             else
               gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-                --title "Zelium $TAG" --notes "$notes" dist/* SHA256SUMS.txt
+                --title "Zelium $TAG" --notes-file notes.md dist/* SHA256SUMS.txt
             fi
           }
           # A release created before an upload failed is found the next time.

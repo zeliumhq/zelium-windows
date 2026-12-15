@@ -1,7 +1,8 @@
 name: Build stage
 description: >-
-  Unpack the previous stage's tree, build until the job's time is nearly up, and save the tree
-  for the next stage unless the build finished with time left to package it here.
+  Unpack the previous stage's tree if it saved one, build until the job's time is nearly up, and
+  save the tree for the next stage unless the build finished with time left to package it here,
+  or zelium's remote cache took everything this stage built.
 inputs:
   arch:
     description: x64 or arm64
@@ -21,6 +22,26 @@ inputs:
   job-minutes:
     description: The job's timeout-minutes, which the build's own deadline is derived from
     required: true
+  cache:
+    description: >-
+      zelium's remote cache through reapi-trust-proxy: off, read, or write (main's own builds;
+      the stage saves a manifest of what it built, which the cache-N job signs and publishes)
+    default: 'off'
+  cache-proxy-sha256:
+    description: Expected SHA-256 of reapi-trust-proxy.exe built by main.yml's cache job
+    default: ''
+  cache-endpoint:
+    description: The cache server, grpcs://host:port (secret ZELIUM_CACHE_ENDPOINT)
+    default: ''
+  cache-ca-cert:
+    description: PEM CA certificate of the cache server (secret ZELIUM_CACHE_CA_CERT)
+    default: ''
+  cache-client-cert:
+    description: PEM client certificate for the cache server (secret ZELIUM_CACHE_CLIENT_CERT)
+    default: ''
+  cache-client-key:
+    description: PEM client key for the cache server (secret ZELIUM_CACHE_CLIENT_KEY)
+    default: ''
 outputs:
   finished:
     description: The build is complete
@@ -28,6 +49,12 @@ outputs:
   package-here:
     description: The build finished early enough to package in this job
     value: ${{ steps.build.outputs.package-here }}
+  tree-saved:
+    description: The tree is saved as the artifact zelium-tree-<arch> for the next job
+    value: ${{ steps.saved.outcome == 'success' }}
+  manifest:
+    description: The stage's cache manifest is saved as the artifact zelium-cache-manifest-<arch>
+    value: ${{ steps.manifest.outcome == 'success' }}
 runs:
   using: composite
   steps:
@@ -182,6 +209,43 @@ runs:
         }
         exit 0
 
+    # zelium's remote cache: reapi-trust-proxy (built from zeliumhq/zelium main by main.yml's cache
+    # job) between siso and the cache server, which it treats as untrusted storage. See
+    # remote-cache.ps1 and zelium_windows/remote_cache.py.
+    - name: Download the cache proxy
+      if: inputs.cache != 'off'
+      uses: actions/download-artifact@v4
+      with:
+        name: reapi-trust-proxy
+        path: ${{ runner.temp }}\zelium-cache\bin
+
+    - name: Start the cache proxy
+      id: cache-start
+      if: inputs.cache != 'off'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        CACHE_MODE: ${{ inputs.cache }}
+        CACHE_SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+        CACHE_PROXY_SHA256: ${{ inputs.cache-proxy-sha256 }}
+        ZELIUM_CACHE_ENDPOINT: ${{ inputs.cache-endpoint }}
+        ZELIUM_CACHE_CA_CERT: ${{ inputs.cache-ca-cert }}
+        ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.cache-client-cert }}
+        ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.cache-client-key }}
+      run: |
+        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
+        Start-ReapiProxy $env:CACHE_MODE $env:CACHE_SLOT
+        exit 0
+
+    # The proxy reads them when it starts and the step above removes them then; this is for a
+    # start that failed.
+    - name: Remove the cache credentials
+      if: always() && inputs.cache != 'off'
+      shell: pwsh
+      run: |
+        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
+        Remove-CacheCredentials
+
     - name: Build
       id: build
       shell: pwsh
@@ -191,6 +255,10 @@ runs:
         ZELIUM_PROFILE: ${{ inputs.profile }}
         ZELIUM_PACKAGE_HERE: ${{ inputs.package-here }}
         ZELIUM_JOB_MINUTES: ${{ inputs.job-minutes }}
+        # Empty without the cache. helium-windows builds for NativeLink when the address is set;
+        # ZELIUM_REMOTE_CACHE makes that a cache with every step run here.
+        SISO_REAPI_ADDRESS: ${{ steps.cache-start.outputs.address }}
+        ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode }}
       run: |
         $started = [long]$env:ZELIUM_JOB_STARTED_AT
         $jobSeconds = [long]$env:ZELIUM_JOB_MINUTES * 60
@@ -214,8 +282,47 @@ runs:
         # would turn into a failed step, skipping the packing below.
         exit 0
 
+    # Also after a failed build, so that the proxy's summary and a tampering check are shown. It
+    # fails the job when the cache server sent a blob that did not match its digest.
+    - name: Stop the cache proxy
+      id: cache-stop
+      if: always() && steps.cache-start.outcome != 'skipped'
+      shell: pwsh
+      env:
+        CACHE_MODE: ${{ steps.cache-start.outputs.mode }}
+        CACHE_BASE: ${{ steps.cache-start.outputs.base }}
+      run: |
+        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
+        Stop-ReapiProxy $env:CACHE_MODE $env:CACHE_BASE
+        exit 0
+
+    # For the cache-N job, which signs it (actions/attest-build-provenance) and publishes it; this
+    # job runs the build's code and so is given no way to sign anything. Only after a build that
+    # finished or stopped at the deadline: a failed build publishes nothing.
+    - name: Save the cache manifest
+      id: manifest
+      if: steps.cache-stop.outputs.manifest-ready == 'true' && steps.build.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-cache-manifest-${{ inputs.arch }}
+        path: ${{ runner.temp }}\zelium-cache\ac.new.zst
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+        overwrite: true
+
+    # The next stage continues this tree, unless this stage started from fresh sources and the
+    # cache took all it built: then the next one starts afresh too and gets those results from the
+    # cache. A stage that stored nothing there (stuck in a link, say) hands its tree on, and from
+    # then on every stage does, so that work the cache cannot hold is never thrown away. The
+    # tree of a finished build always goes on to the package job.
     - name: Pack the tree
-      if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
+      id: pack
+      if: >-
+        inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true' &&
+        (steps.build.outputs.finished == 'true' || inputs.restore == 'true' ||
+        steps.manifest.outcome != 'success' || steps.cache-stop.outputs.progress != 'true')
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
       env:
@@ -246,7 +353,7 @@ runs:
 
     - name: Upload the tree
       id: upload
-      if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
+      if: steps.pack.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@v4
       with:
@@ -267,3 +374,11 @@ runs:
         retention-days: 1
         compression-level: 0
         overwrite: true
+
+    - name: Hand the tree on
+      id: saved
+      if: steps.pack.outcome == 'success'
+      shell: pwsh
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: Write-Host "The next job continues this tree (zelium-tree-$env:ARCH)"

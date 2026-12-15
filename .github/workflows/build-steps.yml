@@ -24,6 +24,23 @@ on:
         description: timeout-minutes of each job (360 at most on GitHub-hosted runners)
         required: true
         type: number
+      cache:
+        description: >-
+          zelium's remote cache: off, read, or write (only main's builds of a zelium commit on
+          zelium's main, on a runner of HOSTED_RUNNERS; main.yml's cache job decides)
+        required: false
+        default: 'off'
+        type: string
+      proxy-sha256-windows:
+        description: SHA-256 of reapi-trust-proxy.exe built by main.yml's cache job
+        required: false
+        default: ''
+        type: string
+      proxy-sha256-linux:
+        description: SHA-256 of reapi-trust-proxy built by main.yml's cache job
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -36,6 +53,8 @@ jobs:
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -54,6 +73,12 @@ jobs:
           profile: ${{ inputs.profile }}
           restore: false
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -69,16 +94,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-1:
+    name: Sign the cache of stage 1
+    needs: stage-1
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-1.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-2:
     name: Stage 2
-    needs: stage-1
-    if: needs.stage-1.outputs.finished == 'false'
+    needs: [stage-1, cache-1]
+    if: >-
+      !cancelled() && needs.stage-1.result == 'success' &&
+      needs.stage-1.outputs.finished == 'false' &&
+      (needs.cache-1.result != 'failure' ||
+      needs.stage-1.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -95,8 +208,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-1.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -112,16 +231,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-2:
+    name: Sign the cache of stage 2
+    needs: stage-2
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-2.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-3:
     name: Stage 3
-    needs: stage-2
-    if: needs.stage-2.outputs.finished == 'false'
+    needs: [stage-2, cache-2]
+    if: >-
+      !cancelled() && needs.stage-2.result == 'success' &&
+      needs.stage-2.outputs.finished == 'false' &&
+      (needs.cache-2.result != 'failure' ||
+      needs.stage-2.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -138,8 +345,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-2.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -155,16 +368,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-3:
+    name: Sign the cache of stage 3
+    needs: stage-3
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-3.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-4:
     name: Stage 4
-    needs: stage-3
-    if: needs.stage-3.outputs.finished == 'false'
+    needs: [stage-3, cache-3]
+    if: >-
+      !cancelled() && needs.stage-3.result == 'success' &&
+      needs.stage-3.outputs.finished == 'false' &&
+      (needs.cache-3.result != 'failure' ||
+      needs.stage-3.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -181,8 +482,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-3.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -198,16 +505,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-4:
+    name: Sign the cache of stage 4
+    needs: stage-4
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-4.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-5:
     name: Stage 5
-    needs: stage-4
-    if: needs.stage-4.outputs.finished == 'false'
+    needs: [stage-4, cache-4]
+    if: >-
+      !cancelled() && needs.stage-4.result == 'success' &&
+      needs.stage-4.outputs.finished == 'false' &&
+      (needs.cache-4.result != 'failure' ||
+      needs.stage-4.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -224,8 +619,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-4.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -241,16 +642,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-5:
+    name: Sign the cache of stage 5
+    needs: stage-5
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-5.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-6:
     name: Stage 6
-    needs: stage-5
-    if: needs.stage-5.outputs.finished == 'false'
+    needs: [stage-5, cache-5]
+    if: >-
+      !cancelled() && needs.stage-5.result == 'success' &&
+      needs.stage-5.outputs.finished == 'false' &&
+      (needs.cache-5.result != 'failure' ||
+      needs.stage-5.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -267,8 +756,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-5.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -284,16 +779,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-6:
+    name: Sign the cache of stage 6
+    needs: stage-6
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-6.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-7:
     name: Stage 7
-    needs: stage-6
-    if: needs.stage-6.outputs.finished == 'false'
+    needs: [stage-6, cache-6]
+    if: >-
+      !cancelled() && needs.stage-6.result == 'success' &&
+      needs.stage-6.outputs.finished == 'false' &&
+      (needs.cache-6.result != 'failure' ||
+      needs.stage-6.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -310,8 +893,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-6.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -327,16 +916,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-7:
+    name: Sign the cache of stage 7
+    needs: stage-7
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-7.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-8:
     name: Stage 8
-    needs: stage-7
-    if: needs.stage-7.outputs.finished == 'false'
+    needs: [stage-7, cache-7]
+    if: >-
+      !cancelled() && needs.stage-7.result == 'success' &&
+      needs.stage-7.outputs.finished == 'false' &&
+      (needs.cache-7.result != 'failure' ||
+      needs.stage-7.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -353,8 +1030,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-7.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -370,16 +1053,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-8:
+    name: Sign the cache of stage 8
+    needs: stage-8
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-8.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-9:
     name: Stage 9
-    needs: stage-8
-    if: needs.stage-8.outputs.finished == 'false'
+    needs: [stage-8, cache-8]
+    if: >-
+      !cancelled() && needs.stage-8.result == 'success' &&
+      needs.stage-8.outputs.finished == 'false' &&
+      (needs.cache-8.result != 'failure' ||
+      needs.stage-8.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -396,8 +1167,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-8.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -413,16 +1190,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-9:
+    name: Sign the cache of stage 9
+    needs: stage-9
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-9.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-10:
     name: Stage 10
-    needs: stage-9
-    if: needs.stage-9.outputs.finished == 'false'
+    needs: [stage-9, cache-9]
+    if: >-
+      !cancelled() && needs.stage-9.result == 'success' &&
+      needs.stage-9.outputs.finished == 'false' &&
+      (needs.cache-9.result != 'failure' ||
+      needs.stage-9.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -439,8 +1304,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-9.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -456,16 +1327,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-10:
+    name: Sign the cache of stage 10
+    needs: stage-10
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-10.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-11:
     name: Stage 11
-    needs: stage-10
-    if: needs.stage-10.outputs.finished == 'false'
+    needs: [stage-10, cache-10]
+    if: >-
+      !cancelled() && needs.stage-10.result == 'success' &&
+      needs.stage-10.outputs.finished == 'false' &&
+      (needs.cache-10.result != 'failure' ||
+      needs.stage-10.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -482,8 +1441,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-10.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -499,16 +1464,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-11:
+    name: Sign the cache of stage 11
+    needs: stage-11
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-11.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-12:
     name: Stage 12
-    needs: stage-11
-    if: needs.stage-11.outputs.finished == 'false'
+    needs: [stage-11, cache-11]
+    if: >-
+      !cancelled() && needs.stage-11.result == 'success' &&
+      needs.stage-11.outputs.finished == 'false' &&
+      (needs.cache-11.result != 'failure' ||
+      needs.stage-11.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -525,8 +1578,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-11.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -542,16 +1601,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-12:
+    name: Sign the cache of stage 12
+    needs: stage-12
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-12.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-13:
     name: Stage 13
-    needs: stage-12
-    if: needs.stage-12.outputs.finished == 'false'
+    needs: [stage-12, cache-12]
+    if: >-
+      !cancelled() && needs.stage-12.result == 'success' &&
+      needs.stage-12.outputs.finished == 'false' &&
+      (needs.cache-12.result != 'failure' ||
+      needs.stage-12.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -568,8 +1715,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-12.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -585,16 +1738,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-13:
+    name: Sign the cache of stage 13
+    needs: stage-13
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-13.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-14:
     name: Stage 14
-    needs: stage-13
-    if: needs.stage-13.outputs.finished == 'false'
+    needs: [stage-13, cache-13]
+    if: >-
+      !cancelled() && needs.stage-13.result == 'success' &&
+      needs.stage-13.outputs.finished == 'false' &&
+      (needs.cache-13.result != 'failure' ||
+      needs.stage-13.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -611,8 +1852,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-13.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -628,16 +1875,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-14:
+    name: Sign the cache of stage 14
+    needs: stage-14
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-14.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-15:
     name: Stage 15
-    needs: stage-14
-    if: needs.stage-14.outputs.finished == 'false'
+    needs: [stage-14, cache-14]
+    if: >-
+      !cancelled() && needs.stage-14.result == 'success' &&
+      needs.stage-14.outputs.finished == 'false' &&
+      (needs.cache-14.result != 'failure' ||
+      needs.stage-14.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -654,8 +1989,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-14.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -671,16 +2012,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-15:
+    name: Sign the cache of stage 15
+    needs: stage-15
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-15.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-16:
     name: Stage 16
-    needs: stage-15
-    if: needs.stage-15.outputs.finished == 'false'
+    needs: [stage-15, cache-15]
+    if: >-
+      !cancelled() && needs.stage-15.result == 'success' &&
+      needs.stage-15.outputs.finished == 'false' &&
+      (needs.cache-15.result != 'failure' ||
+      needs.stage-15.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -697,8 +2126,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-15.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -714,16 +2149,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-16:
+    name: Sign the cache of stage 16
+    needs: stage-16
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-16.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-17:
     name: Stage 17
-    needs: stage-16
-    if: needs.stage-16.outputs.finished == 'false'
+    needs: [stage-16, cache-16]
+    if: >-
+      !cancelled() && needs.stage-16.result == 'success' &&
+      needs.stage-16.outputs.finished == 'false' &&
+      (needs.cache-16.result != 'failure' ||
+      needs.stage-16.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -740,8 +2263,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-16.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -757,16 +2286,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-17:
+    name: Sign the cache of stage 17
+    needs: stage-17
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-17.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-18:
     name: Stage 18
-    needs: stage-17
-    if: needs.stage-17.outputs.finished == 'false'
+    needs: [stage-17, cache-17]
+    if: >-
+      !cancelled() && needs.stage-17.result == 'success' &&
+      needs.stage-17.outputs.finished == 'false' &&
+      (needs.cache-17.result != 'failure' ||
+      needs.stage-17.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -783,8 +2400,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-17.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -800,16 +2423,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-18:
+    name: Sign the cache of stage 18
+    needs: stage-18
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-18.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-19:
     name: Stage 19
-    needs: stage-18
-    if: needs.stage-18.outputs.finished == 'false'
+    needs: [stage-18, cache-18]
+    if: >-
+      !cancelled() && needs.stage-18.result == 'success' &&
+      needs.stage-18.outputs.finished == 'false' &&
+      (needs.cache-18.result != 'failure' ||
+      needs.stage-18.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -826,8 +2537,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-18.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -843,16 +2560,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-19:
+    name: Sign the cache of stage 19
+    needs: stage-19
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-19.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-20:
     name: Stage 20
-    needs: stage-19
-    if: needs.stage-19.outputs.finished == 'false'
+    needs: [stage-19, cache-19]
+    if: >-
+      !cancelled() && needs.stage-19.result == 'success' &&
+      needs.stage-19.outputs.finished == 'false' &&
+      (needs.cache-19.result != 'failure' ||
+      needs.stage-19.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -869,8 +2674,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-19.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -886,16 +2697,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-20:
+    name: Sign the cache of stage 20
+    needs: stage-20
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-20.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-21:
     name: Stage 21
-    needs: stage-20
-    if: needs.stage-20.outputs.finished == 'false'
+    needs: [stage-20, cache-20]
+    if: >-
+      !cancelled() && needs.stage-20.result == 'success' &&
+      needs.stage-20.outputs.finished == 'false' &&
+      (needs.cache-20.result != 'failure' ||
+      needs.stage-20.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -912,8 +2811,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-20.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -929,16 +2834,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-21:
+    name: Sign the cache of stage 21
+    needs: stage-21
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-21.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-22:
     name: Stage 22
-    needs: stage-21
-    if: needs.stage-21.outputs.finished == 'false'
+    needs: [stage-21, cache-21]
+    if: >-
+      !cancelled() && needs.stage-21.result == 'success' &&
+      needs.stage-21.outputs.finished == 'false' &&
+      (needs.cache-21.result != 'failure' ||
+      needs.stage-21.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -955,8 +2948,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-21.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -972,16 +2971,104 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-22:
+    name: Sign the cache of stage 22
+    needs: stage-22
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-22.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   stage-23:
     name: Stage 23
-    needs: stage-22
-    if: needs.stage-22.outputs.finished == 'false'
+    needs: [stage-22, cache-22]
+    if: >-
+      !cancelled() && needs.stage-22.result == 'success' &&
+      needs.stage-22.outputs.finished == 'false' &&
+      (needs.cache-22.result != 'failure' ||
+      needs.stage-22.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -998,8 +3085,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-22.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1016,15 +3109,103 @@ jobs:
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
 
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-23:
+    name: Sign the cache of stage 23
+    needs: stage-23
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-23.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
+
   stage-24:
     name: Stage 24
-    needs: stage-23
-    if: needs.stage-23.outputs.finished == 'false'
+    needs: [stage-23, cache-23]
+    if: >-
+      !cancelled() && needs.stage-23.result == 'success' &&
+      needs.stage-23.outputs.finished == 'false' &&
+      (needs.cache-23.result != 'failure' ||
+      needs.stage-23.outputs.tree-saved == 'true')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.job-minutes }}
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
+      tree-saved: ${{ steps.stage.outputs.tree-saved }}
+      manifest: ${{ steps.stage.outputs.manifest }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -1041,8 +3222,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
-          restore: true
+          restore: ${{ needs.stage-23.outputs.tree-saved == 'true' }}
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1058,6 +3245,88 @@ jobs:
           windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
           evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
           evs-passwd: ${{ secrets.EVS_PASSWD }}
+
+  # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
+  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  cache-24:
+    name: Sign the cache of stage 24
+    needs: stage-24
+    if: >-
+      inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
+      needs.stage-24.outputs.manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-cache-manifest-${{ inputs.arch }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      # Before the attestation: verify the proxy binary matches what main.yml's cache job built
+      # (so a compromised stage-N cannot swap the reapi-trust-proxy artifact), then check that the
+      # manifest is well-formed for this slot.
+      - name: Check the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      # After the attestation, so that a stage that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
 
   # The build finished in a stage without the time to package it there.
   package:
@@ -1087,6 +3356,12 @@ jobs:
           restore: true
           save-tree: false
           job-minutes: ${{ inputs.job-minutes }}
+          cache: ${{ inputs.cache == 'off' && 'off' || 'read' }}
+          cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
       - name: Check that the build is complete
         if: steps.stage.outputs.finished != 'true'
         run: throw 'The saved tree did not finish building'
@@ -1111,10 +3386,13 @@ jobs:
     if: needs.stage-24.outputs.finished == 'false'
     runs-on: ubuntu-latest
     steps:
-      - run: |
+      - env:
+          ARCH: ${{ inputs.arch }}
+        run: |
           echo "::error::24 stages did not finish the build. Raise the stage count" \
             "(tools/gen_build_steps.py --stages) or use a larger runner. The tree of the last" \
-            "stage is kept for a day as the artifact zelium-tree-${{ inputs.arch }}."
+            "stage, if it handed one on, is kept for a day as the artifact" \
+            "zelium-tree-$ARCH."
           exit 1
 
   # The tree artifact is tens of GB and billed by the hour; once packaged it is not needed.

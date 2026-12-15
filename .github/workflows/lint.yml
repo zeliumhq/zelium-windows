@@ -22,7 +22,26 @@ jobs:
         run: python3 tools/gen_build_steps.py --check
 
       - name: Compile the Python scripts
-        run: python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py
+        run: python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py tests/*.py
+
+      - name: Python tests
+        run: python3 -m unittest discover -s tests
+
+      # The scripts the composite actions dot-source; the runner has pwsh.
+      - name: Parse the PowerShell scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem -Recurse -Filter *.ps1 .github) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) {
+              Write-Host "::error file=$($file.FullName),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
 
       # download-actionlint.bash fetches the release once, with no retry of its own.
       - name: actionlint

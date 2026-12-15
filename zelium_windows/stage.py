@@ -204,16 +204,17 @@ def _stop(job, group):
     print(f'siso state: {describe_state()}', flush=True)
 
 
-def autoninja(targets, jobs, timeout):
+def autoninja(targets, jobs, timeout, siso_args=()):
     """helium-windows' gn.autoninja(targets, jobs, timeout), but stopping siso cleanly
 
-    At the timeout the build is stopped, and the script exits with 42 like helium-windows' does.
+    At the timeout the build is stopped, and the script exits with 42 like helium-windows' does;
+    without one (None) it builds to the end. autoninja passes siso_args on to siso ninja.
     """
     os.environ.setdefault('SISO_PATH', str(SOURCE_TREE / 'third_party/siso/cipd/siso.exe'))
     command = [sys.executable, 'third_party\\depot_tools\\autoninja.py']
     if jobs is not None:
         command += ['-j', jobs]
-    command += ['-C', 'out\\Default', *targets]
+    command += ['-C', 'out\\Default', *siso_args, *targets]
     # As helium-windows' toolchain.run_build_process runs it, in a process group of its own,
     # which the timeout interrupts without interrupting build.py.
     vcvars = toolchain._get_vcvars_path()  # pylint: disable=protected-access

@@ -62,7 +62,45 @@ if it has an hour left; otherwise a last job does. Once packaged, the tree artif
 Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runner`, `job-minutes`,
 `profile` (`official`, or `fast` to only check that it builds: no LTO, no PGO, no symbols),
 `do-release` and `release-to` (a pre-release here, tagged `<helium version>-<zelium commit>`, or the
-Windows files of zelium's `dev` pre-release).
+Windows files of zelium's `dev` pre-release), `use-cache` (on by default: the remote cache below,
+when its secrets are set and the zelium commit is on zelium's `main`).
+
+### Remote cache
+
+With the `ZELIUM_CACHE_*` secrets set and `use-cache` on, siso looks each step up in zelium's
+shared REAPI cache before it runs it. A step it misses runs on the runner, as without the cache:
+nothing is executed remotely. The cache server is treated as untrusted storage. Each stage runs
+[reapi-trust-proxy](https://github.com/zeliumhq/zelium/tree/main/tools/reapi-trust-proxy) on
+`127.0.0.1:9092` between siso and the server (mTLS); the `cache` job builds it from zelium's
+`main`, whichever zelium commit is being built. The proxy:
+
+- hashes every blob the server sends and rejects any that does not match its digest. siso then
+  builds that step itself, but the stage fails with `SECURITY: CAS SHA-256 mismatch detected`
+  and its results are not published;
+- never takes an action result (which outputs a step has) from the server. It takes them from
+  this build, and from the slot's manifest (`win-<arch>-<profile>`) only if
+  `gh attestation verify` shows that this repository's `build-steps.yml` signed it on `main` on
+  a GitHub-hosted runner. A manifest that fails the check is ignored, with a warning in the job
+  summary, and the stage starts with no cached results. It is replaced only by a stage that
+  stored new results; a check that could not be made (GitHub's API or Sigstore did not answer)
+  never lets a stage replace it.
+
+The cache is only for zelium commits on zelium's `main`. A build of any other commit (a branch,
+a pull request) does not use it at all: that code runs as the runner's administrator, beside the
+proxy and its mTLS key. Only a run from `main` on one of GitHub's standard Windows runners
+(`windows-2025`, `windows-2022`, `windows-latest`, `windows-11-arm`) writes to the cache. Each of
+its stages saves the merged manifest, and the `cache-N` job after the stage checks it
+(`reapi-trust-proxy inspect`), signs it (`actions/attest-build-provenance`) and uploads it. That
+job runs on Linux and runs none of the build's code; the stage jobs get no OIDC token, so the
+build cannot sign a manifest, and `cache-N` signs nothing a stage on another runner saved. Every
+other build of a commit on zelium's `main` reads `main`'s results and adds none. Each stage's job
+summary shows the proxy's hits, misses and writes.
+
+A stage that started from a fresh tree and stored new results in a signed manifest does not hand
+its unfinished tree on: the next stage starts from scratch and takes those steps from the cache,
+instead of unpacking tens of GB. Once a stage starts from a handed-on tree, every later stage
+hands its tree on, and a finished build always does. With the cache off, every stage hands its
+tree on.
 
 ### Secrets and variables
 
@@ -72,6 +110,7 @@ Windows files of zelium's `dev` pre-release).
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_CERTIFICATE_NAME` (secrets) | optional: sign with Azure Artifact Signing. All six or none |
 | `WINDOWS_PFX_BASE64`, `WINDOWS_PFX_PASSWORD` (secrets) | optional: sign with a certificate file instead (`base64 -w0 cert.pfx`) |
 | `EVS_PASSWD` (secret), `EVS_ACCOUNT_NAME` (variable) | optional: castLabs VMP signing for Widevine |
+| `ZELIUM_CACHE_ENDPOINT`, `ZELIUM_CACHE_CA_CERT`, `ZELIUM_CACHE_CLIENT_CERT`, `ZELIUM_CACHE_CLIENT_KEY` (secrets) | optional: the remote cache, `grpcs://host:port` and the PEM files of its mTLS client. All four or none |
 
 Without signing secrets the packages are unsigned and SmartScreen warns on first run.
 
@@ -95,10 +134,12 @@ debug symbols (zelium publishes none), which keeps the PDB of `chrome.dll` small
   payment method and an Actions budget are needed either way.
 - **Larger runners** (Team plan or above) take a label in `runner`: 16 cores ($0.082 per minute)
   should finish in one or two stages for about the same price per build, with no tree to hand on.
+  They only read the remote cache: a label alone does not tell one from a self-hosted runner.
 - **A public repository** gets 4 cores and 16 GB for free, with public logs and artifacts.
 - **A self-hosted runner**: pass a JSON array of its labels in `runner` and raise `job-minutes`
-  (one stage then does the whole build). It builds in `\zw` on its fixed drive with the most free
-  space, which needs about 150 GB, unless the runner's environment sets `ZELIUM_ROOT`.
+  (one stage then does the whole build); it only reads the remote cache. It builds in `\zw` on
+  its fixed drive with the most free space, which needs about 150 GB, unless the runner's
+  environment sets `ZELIUM_ROOT`.
 
 Each stage builds in `\zw` on the runner's fixed drive with the most free space: on
 `windows-2025`, `D:` with about 220 GB, while `C:` has about 25 GB left after setup. Only when no
@@ -106,6 +147,25 @@ drive has 130 GB free does a GitHub-hosted stage first remove toolchains the bui
 (Android, Haskell, MSYS2, databases, most of the tool cache) from `C:`.
 
 The tree artifact is billed by the hour while it exists (a day at most).
+
+## Verifying a release
+
+Each installer and zip that `main.yml` publishes has a signed SLSA build provenance attestation,
+listed at <https://github.com/zeliumhq/zelium-windows/attestations>. With the
+[GitHub CLI](https://cli.github.com):
+
+```
+gh attestation verify zelium_<version>_x64-installer.exe \
+  --repo zeliumhq/zelium-windows \
+  --signer-workflow zeliumhq/zelium-windows/.github/workflows/main.yml@refs/heads/main \
+  --source-ref refs/heads/main \
+  --deny-self-hosted-runners
+```
+
+It checks that the file is exactly what a run of this repository's `main.yml` from `main`
+published on a GitHub-hosted runner, and names that run. Each release's notes give the command
+for its own files. The Windows files in zelium's `dev` pre-release are renamed copies, and the
+check goes by content, so they verify the same way.
 
 ## Locally (Windows)
 

@@ -11,6 +11,9 @@ added after Helium's patches and before Helium's substitutions, then builds the 
 
 In CI (--ci START), a run stops before the job's time is up and exits with 42; the next stage
 continues in the same tree (see .github/actions/stage and zelium_windows/stage.py).
+
+With ZELIUM_REMOTE_CACHE=read|write and SISO_REAPI_ADDRESS set to reapi-trust-proxy, siso looks
+results up in zelium's remote cache and runs every step itself (zelium_windows/remote_cache.py).
 """
 
 import argparse
@@ -24,7 +27,7 @@ from pathlib import Path
 
 # Puts helium-windows and helium-chromium/utils on sys.path.
 import zelium_windows  # pylint: disable=unused-import
-from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, retry, stage, strings
+from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, remote_cache, retry, stage, strings
 
 # pylint: disable=wrong-import-order
 from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
@@ -140,12 +143,56 @@ def default_jobs():
     return max(1, min(os.cpu_count() or 1, status.ullTotalPhys // (3 << 30)))
 
 
+def remote_cache_mode():
+    """ZELIUM_REMOTE_CACHE: None, 'read' or 'write'. Exits on a setting siso cannot use."""
+    try:
+        return remote_cache.mode()
+    except remote_cache.RemoteCacheError as error:
+        sys.exit(f'error: {error}')
+
+
+def check_remote_cache_args():
+    """Exits unless OUT_DIR's args.gn builds with the remote cache. Also for a tree that a
+    previous stage configured: the cache only works with what remote_cache expects."""
+    try:
+        remote_cache.check_gn_args(
+            gn_args.parse((OUT_DIR / 'args.gn').read_text(encoding='utf-8')))
+    except remote_cache.RemoteCacheError as error:
+        sys.exit(f'error: {error}')
+
+
+def build(args, cache):
+    """Runs siso: to the end, or in CI until the stage's time is up (then exits with 42)."""
+    jobs = args.thread_count or os.environ.get('ZELIUM_BUILD_JOBS') or default_jobs()
+    jobs = str(jobs) if jobs else None
+    siso_args = []
+    if cache:
+        # -local_jobs instead of -j, which autoninja turns into -remote_jobs with use_remoteexec.
+        siso_args = remote_cache.siso_flags(cache, jobs)
+        jobs = None
+    if not args.ci:
+        if siso_args:
+            stage.autoninja(TARGETS, jobs, None, siso_args)
+        else:
+            gn.autoninja(TARGETS, jobs)
+        return
+
+    timeout = int(_CI_STAGE_SECONDS - (int(time.time()) - args.ci))
+    print(f'{timeout} seconds left for the build in this stage; siso state: '
+          f'{stage.describe_state()}', flush=True)
+    if timeout <= 0:
+        sys.exit(42)
+    # Not gn.autoninja(..., timeout): its stop cuts siso short of saving its state (see stage.py).
+    stage.autoninja(TARGETS, jobs, timeout, siso_args)
+
+
 def main():
     args = parse_args()
+    cache = remote_cache_mode()
     revision = zelium_revision(args.zelium)
     make_tmp_paths()  # ninja fails without TMP and TEMP, on a fresh runner too
-    print(f'zelium {revision}, profile {args.profile}, {"arm64" if args.arm else "x64"}',
-          flush=True)
+    print(f'zelium {revision}, profile {args.profile}, {"arm64" if args.arm else "x64"}, '
+          f'remote cache: {cache or "off"}', flush=True)
 
     # A CI stage after the first resumes the previous stage's tree.
     if not args.ci or not (SOURCE_TREE / 'BUILD.gn').exists():
@@ -172,22 +219,11 @@ def main():
             sys.exit(f'error: {error}')
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         (OUT_DIR / 'args.gn').write_text(gn_text, encoding='utf-8')
+    if cache:
+        check_remote_cache_args()
     if not args.ci or not (OUT_DIR / 'build.ninja').exists():
         gn.gen()
-
-    jobs = args.thread_count or os.environ.get('ZELIUM_BUILD_JOBS') or default_jobs()
-    jobs = str(jobs) if jobs else None
-    if not args.ci:
-        gn.autoninja(TARGETS, jobs)
-        return
-
-    timeout = int(_CI_STAGE_SECONDS - (int(time.time()) - args.ci))
-    print(f'{timeout} seconds left for the build in this stage; siso state: '
-          f'{stage.describe_state()}', flush=True)
-    if timeout <= 0:
-        sys.exit(42)
-    # Not gn.autoninja(..., timeout): its stop cuts siso short of saving its state (see stage.py).
-    stage.autoninja(TARGETS, jobs, timeout)
+    build(args, cache)
 
 
 if __name__ == '__main__':
