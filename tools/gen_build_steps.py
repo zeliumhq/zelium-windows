@@ -8,14 +8,16 @@ A GitHub-hosted job ends after 6 hours, and a Chromium build takes far longer on
 Each stage builds until its time is nearly up and hands the tree to the next one as an artifact;
 GitHub Actions has no loops, so the chain is written out here.
 
-With zelium's remote cache in write mode (main's own builds), a stage that started from fresh
-sources and stored its work in the cache hands on no tree: the next one starts afresh and takes
-those results from the cache. The manifest of the cache a stage saves is checked, signed and
-published by the cache-N job after it. That job runs none of the build's code, and it is the only
-one given a GitHub OIDC token (id-token: write): a stage job runs the build's code, and must not
-be able to sign a manifest that main's later builds would trust. Nor does cache-N sign what a
-stage on any runner but one of GitHub's own (HOSTED_RUNNERS) saved: a self-hosted runner can
-upload any manifest it likes.
+Every stage that does not finish hands its tree on, with the remote cache too: a stage that started
+from fresh sources would replay all the work before it from the cache, which takes longer by the
+stage (see the stage action's Pack the tree). With zelium's remote cache in write mode (main's own
+builds), each stage also stores its results there for later builds, and the manifest of the cache it
+saves is checked, signed and published by the cache-N job after it; the next stage waits for that
+job, so that its own manifest, which replaces the server's, includes them. cache-N runs none of the
+build's code, and it is the only one given a GitHub OIDC token (id-token: write): a stage job runs
+the build's code, and must not be able to sign a manifest that main's later builds would trust. Nor
+does cache-N sign what a stage on any runner but one of GitHub's own (HOSTED_RUNNERS) saved: a
+self-hosted runner can upload any manifest it likes.
 
     tools/gen_build_steps.py [--stages N] [--check]
 
@@ -136,8 +138,9 @@ def stage_job(number):
     previous = number - 1
     lines = [f'  stage-{number}:', f'    name: Stage {number}']
     if not first:
-        # A failed cache-N (signing or publishing) stops the chain when the stage before it
-        # handed its work on through the cache alone; with its tree, the chain goes on.
+        # After cache-N, whose manifest this stage loads and extends. A failed cache-N (signing or
+        # publishing) loses that stage's results to the cache, not to the build: with its tree,
+        # the chain goes on. Only a stage that handed on no tree would leave the next nothing.
         lines += [
             f'    needs: [stage-{previous}, cache-{previous}]',
             '    if: >-',

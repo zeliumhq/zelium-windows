@@ -34,9 +34,9 @@ from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source
 from scripts.toolchain import make_tmp_paths  # helium-windows
 from _common import USE_REGISTRY, ExtractorEnum  # helium-chromium/utils
 
-# GitHub stops a job after 6 hours. The build stops before that, leaving time to pack the tree
-# and upload it for the next stage; 2-core runners compress slowly.
-_CI_STAGE_SECONDS = float(os.environ.get('ZELIUM_STAGE_SECONDS') or 5 * 60 * 60)
+# GitHub stops a job after 6 hours. The build stops 45 minutes before that, leaving time to pack
+# the tree and upload it for the next stage (the stage action sets ZELIUM_STAGE_SECONDS).
+_CI_STAGE_SECONDS = float(os.environ.get('ZELIUM_STAGE_SECONDS') or (6 * 60 - 45) * 60)
 
 # Zelium does not ship chromedriver, which helium-windows also builds.
 TARGETS = ('chrome', 'setup', 'mini_installer')

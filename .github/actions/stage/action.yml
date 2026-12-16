@@ -1,8 +1,7 @@
 name: Build stage
 description: >-
   Unpack the previous stage's tree if it saved one, build until the job's time is nearly up, and
-  save the tree for the next stage unless the build finished with time left to package it here,
-  or zelium's remote cache took everything this stage built.
+  save the tree for the next job unless the build finished with time left to package it here.
 inputs:
   arch:
     description: x64 or arm64
@@ -58,46 +57,16 @@ outputs:
 runs:
   using: composite
   steps:
-    # download-artifact retries a broken transfer itself, 5 seconds apart, which a longer storage
-    # outage outlasts; a stage that fails here ends the chain. As with the upload below, it gets
-    # one more try a minute later, which overwrites what the first one left.
-    - name: Download the tree
-      id: download
-      if: inputs.restore == 'true'
-      continue-on-error: true
-      uses: actions/download-artifact@v4
-      with:
-        name: zelium-tree-${{ inputs.arch }}
-        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
-
-    - name: Wait before downloading the tree again
-      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
-      shell: pwsh
-      run: Start-Sleep -Seconds 60
-
-    - name: Download the tree again
-      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
-      uses: actions/download-artifact@v4
-      with:
-        name: zelium-tree-${{ inputs.arch }}
-        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
-
-    - name: Unpack the tree
-      if: inputs.restore == 'true'
-      shell: pwsh
-      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
-      run: |
-        7z x tree.zip -y -bso0 -bsp0
-        if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
-        Remove-Item tree.zip
-
     # The ThinLTO link of chrome.dll is one lld-link process whose commit charge can pass a
     # GitHub-hosted runner's RAM, and Windows fails an allocation once RAM plus the pagefile is
     # committed. Each stage is a fresh VM, so every one adds a pagefile before it builds, on the
     # fixed drive with the most room once the build drive (ZELIUM_ROOT) keeps the space the tree
     # needs and every other drive a little for the system. The pagefile is created with
     # NtCreatePagingFile, which takes effect at once; the registry setting would need a reboot.
-    # Best effort: a runner that refuses keeps its own pagefile.
+    # Best effort: a runner that refuses keeps its own pagefile. Before the tree is unpacked, while
+    # the space reserved for it is still free: after it, a late stage's tree would leave a 150 GB
+    # build drive (some windows-2025 runners have one) nothing to spare, and the pagefile would go
+    # to C:, at 16 GB instead of up to 32.
     - name: Enlarge the pagefile
       if: runner.os == 'Windows' && runner.environment == 'github-hosted'
       continue-on-error: true
@@ -209,6 +178,49 @@ runs:
         }
         exit 0
 
+    # download-artifact retries a broken transfer itself, 5 seconds apart, which a longer storage
+    # outage outlasts; a stage that fails here ends the chain. As with the upload below, it gets
+    # one more try a minute later, which overwrites what the first one left.
+    - name: Download the tree
+      id: download
+      if: inputs.restore == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+
+    - name: Wait before downloading the tree again
+      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
+      shell: pwsh
+      run: Start-Sleep -Seconds 60
+
+    - name: Download the tree again
+      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
+      uses: actions/download-artifact@v4
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+
+    # Then checks that the files kept their mtimes (see Pack the tree), which siso builds on.
+    - name: Unpack the tree
+      if: inputs.restore == 'true'
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      env:
+        PYTHONPATH: ${{ env.ZELIUM_ROOT }}
+      run: |
+        $drive = (Split-Path -Qualifier $env:ZELIUM_ROOT).TrimEnd(':')
+        $started = Get-Date
+        7z x tree.zip -y -bso0 -bsp0
+        if ($LASTEXITCODE) { throw "7z failed: $LASTEXITCODE" }
+        Remove-Item tree.zip
+        $minutes = ((Get-Date) - $started).TotalMinutes
+        Write-Host ('Unpacked in {0:N1} minutes; {1}: {2:N1} GB free' -f $minutes, $drive,
+          ((Get-PSDrive $drive).Free / 1GB))
+        python -m zelium_windows.tree check src
+        if ($LASTEXITCODE) { throw 'The tree lost its file times on the way (see above)' }
+
     # zelium's remote cache: reapi-trust-proxy (built from zeliumhq/zelium main by main.yml's cache
     # job) between siso and the cache server, which it treats as untrusted storage. See
     # remote-cache.ps1 and zelium_windows/remote_cache.py.
@@ -272,8 +284,11 @@ runs:
       run: |
         $started = [long]$env:ZELIUM_JOB_STARTED_AT
         $jobSeconds = [long]$env:ZELIUM_JOB_MINUTES * 60
-        # Leave an hour to pack and upload the tree (a 2-core runner packs ~60 GB slowly).
-        if (-not $env:ZELIUM_STAGE_SECONDS) { $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 3600 }
+        # Leave 45 minutes to stop siso (seconds; 5 minutes at most, see zelium_windows/stage.py),
+        # pack the tree and upload it, twice if need be. On a 4-core windows-2025 a third of a
+        # build, 26 GB, packed into 4.7 GB in 5 minutes and uploaded in under one; a whole
+        # official tree should take some 15 minutes, which leaves the rest as margin.
+        if (-not $env:ZELIUM_STAGE_SECONDS) { $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 45 * 60 }
 
         $buildArgs = @('build.py', '--ci', $started, '--profile', $env:ZELIUM_PROFILE)
         if ($env:ZELIUM_ARCH -eq 'arm64') { $buildArgs += '--arm' }
@@ -322,17 +337,20 @@ runs:
         compression-level: 0
         overwrite: true
 
-    # The next stage continues this tree, unless this stage started from fresh sources and the
-    # cache took all it built: then the next one starts afresh too and gets those results from the
-    # cache. A stage that stored nothing there (stuck in a link, say) hands its tree on, and from
-    # then on every stage does, so that work the cache cannot hold is never thrown away. The
-    # tree of a finished build always goes on to the package job.
+    # Every stage that does not finish hands its whole tree (src, out\Default in it) on, and so
+    # does a finished build that does not package here, for the package job. The remote cache is
+    # no substitute: a stage that starts from fresh sources spends 13 minutes preparing them, and
+    # then replays every step the stages before it ran, which grows by the stage. Stage 2 of a
+    # cold official build took 48 minutes to get back to where stage 1 stopped (20,000 cache hits,
+    # and the steps the cache does not hold, Python, mojom and GN actions, run again). Packing,
+    # moving and unpacking a third of a build's tree took 14 minutes, the packing in time this
+    # stage keeps for it anyway, and the next stage skips preparing the sources. Only the whole
+    # tree will do: a fresh src, even of the same commit, has new mtimes on every file that a patch
+    # or a generator wrote, and siso rebuilds whatever depends on them. Each stage still stores
+    # its results in the cache, for later builds.
     - name: Pack the tree
       id: pack
-      if: >-
-        inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true' &&
-        (steps.build.outputs.finished == 'true' || inputs.restore == 'true' ||
-        steps.manifest.outcome != 'success' || steps.cache-stop.outputs.progress != 'true')
+      if: inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
       env:
@@ -342,13 +360,17 @@ runs:
         $drive = (Split-Path -Qualifier $env:ZELIUM_ROOT).TrimEnd(':')
         function Get-FreeGB { [math]::Round((Get-PSDrive $drive).Free / 1GB, 1) }
         Write-Host "${drive}: $(Get-FreeGB) GB free before packing"
+        $started = Get-Date
         # Symbolic links from the Chromium tarballs that point at a directory or at nothing, which
         # 7z cannot pack (see zelium_windows/tree.py). Should this fail, 7z warns of the same links.
-        python -m zelium_windows.tree src
+        python -m zelium_windows.tree links src
         if ($LASTEXITCODE) { Write-Host "::warning::Could not remove the links 7z cannot read: $LASTEXITCODE" }
-        # -mtc=on stores NTFS timestamps (100 ns), which 7z x restores: siso compares each file's
-        # mtime exactly with .siso_fs_state and .siso_deps and rebuilds what differs. -mx=1 because
-        # CPU time is the bottleneck.
+        # 7z stores NTFS times (100 ns) in the zip (-mtc=on: creation times too), and 7z x restores
+        # them: siso compares each file's mtime exactly with .siso_fs_state and .siso_deps and
+        # rebuilds what differs. The next stage checks the marker's mtime before it builds.
+        # -mx=1 because CPU time is the bottleneck.
+        python -m zelium_windows.tree mark src
+        if ($LASTEXITCODE) { throw "Could not write the mtime marker: $LASTEXITCODE" }
         7z a -tzip tree.zip src -mx=1 -mtc=on -bso0 -bsp0
         # 1 is 7-Zip's warning: the files it could not read (listed above) are left out and the
         # archive is complete without them. The next stage is better off with that tree than with
@@ -358,7 +380,9 @@ runs:
         } elseif ($LASTEXITCODE) {
           throw "7z failed: $LASTEXITCODE"
         }
-        Write-Host "tree.zip: $([math]::Round((Get-Item tree.zip).Length / 1GB, 1)) GB, ${drive}: $(Get-FreeGB) GB left"
+        $minutes = ((Get-Date) - $started).TotalMinutes
+        Write-Host ('tree.zip: {0:N1} GB in {1:N1} minutes; {2}: {3} GB left' -f
+          ((Get-Item tree.zip).Length / 1GB), $minutes, $drive, (Get-FreeGB))
         exit 0
 
     - name: Upload the tree

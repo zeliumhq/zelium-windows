@@ -239,6 +239,44 @@ class CacheProxyScriptTest(unittest.TestCase):
         self.assertIn('no longer serves on 127.0.0.1:9092', result.stdout + result.stderr)
 
 
+class TreeHandoffTest(unittest.TestCase):
+    """Each stage hands its tree on, and the next one checks that it kept its mtimes"""
+
+    def setUp(self):
+        self.steps = steps((STAGE_DIR / 'action.yml').read_text())
+        self.order = list(self.steps)
+
+    @staticmethod
+    def condition(step):
+        match = re.search(r'^      if: (>-\n(?:        .*\n)+|.*\n)', step + '\n', re.MULTILINE)
+        return ' '.join(match[1].replace('>-', '').split()) if match else None
+
+    def test_every_unfinished_stage_packs(self):
+        """The cache is no reason to start the next stage from fresh sources"""
+        self.assertEqual(self.condition(self.steps['Pack the tree']),
+                         "inputs.save-tree == 'true' && steps.build.outputs.package-here != 'true'")
+
+    def test_marked_before_packing_and_checked_after_unpacking(self):
+        pack = self.steps['Pack the tree']
+        self.assertLess(pack.index('python -m zelium_windows.tree mark src'),
+                        pack.index('7z a -tzip tree.zip src'))
+        self.assertIn('-mtc=on', pack)
+        unpack = self.steps['Unpack the tree']
+        self.assertLess(unpack.index('7z x tree.zip'),
+                        unpack.index('python -m zelium_windows.tree check src'))
+        self.assertIn('PYTHONPATH: ${{ env.ZELIUM_ROOT }}', unpack)
+
+    def test_pagefile_before_the_tree(self):
+        """The pagefile's reserve for the tree is measured while the tree is not there yet"""
+        self.assertLess(self.order.index('Enlarge the pagefile'),
+                        self.order.index('Download the tree'))
+
+    def test_build_stops_before_the_pack(self):
+        build = self.steps['Build']
+        self.assertIn('$env:ZELIUM_STAGE_SECONDS = $jobSeconds - 45 * 60', build)
+        self.assertLess(self.order.index('Build'), self.order.index('Pack the tree'))
+
+
 class RunScriptTest(unittest.TestCase):
 
     def test_no_expressions_in_scripts(self):

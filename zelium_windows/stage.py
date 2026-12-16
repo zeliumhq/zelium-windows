@@ -29,7 +29,7 @@ from scripts import OUT_DIR, SOURCE_TREE, toolchain  # helium-windows
 from _common import ENCODING  # helium-chromium/utils
 
 # siso saves its state in seconds to a minute; this only bounds a siso that hangs. It comes out
-# of the hour that the stage keeps for packing and uploading the tree.
+# of the 45 minutes that the stage keeps for packing and uploading the tree.
 STOP_SECONDS = 5 * 60
 
 # What siso keeps in OUT_DIR to build incrementally. A clean exit saves .siso_fs_state and

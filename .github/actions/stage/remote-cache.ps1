@@ -372,9 +372,8 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot) {
 
 # Stops the proxy, which saves the manifest (in write mode) and its summary, and fails when the
 # cache server sent a blob that did not match its digest. Writes the step outputs
-# `manifest-ready` (ac.new.zst is there to be signed and replace the server's), `progress` (this
-# stage stored results in it, so the next stage can start from the cache instead of this tree),
-# `writes` and `mismatches`. $Base is Start-ReapiProxy's `base`.
+# `manifest-ready` (ac.new.zst is there to be signed and replace the server's), `writes` and
+# `mismatches`. $Base is Start-ReapiProxy's `base`.
 function Stop-ReapiProxy([string] $Mode, [string] $Base) {
   $stats = $null
   $saved = $false
@@ -438,6 +437,5 @@ function Stop-ReapiProxy([string] $Mode, [string] $Base) {
     $ready = $false
   }
   "manifest-ready=$("$ready".ToLower())" >> $env:GITHUB_OUTPUT
-  "progress=$("$($ready -and $writes -gt 0)".ToLower())" >> $env:GITHUB_OUTPUT
   Write-Host "Remote cache: $writes results stored, $mismatches digest mismatches, manifest to sign: $ready"
 }

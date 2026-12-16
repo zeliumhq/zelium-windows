@@ -97,11 +97,14 @@ build cannot sign a manifest, and `cache-N` signs nothing a stage on another run
 other build of a commit on zelium's `main` reads `main`'s results and adds none. Each stage's job
 summary shows the proxy's hits, misses and writes.
 
-A stage that started from a fresh tree and stored new results in a signed manifest does not hand
-its unfinished tree on: the next stage starts from scratch and takes those steps from the cache,
-instead of unpacking tens of GB. Once a stage starts from a handed-on tree, every later stage
-hands its tree on, and a finished build always does. With the cache off, every stage hands its
-tree on.
+The cache does not replace the tree a stage hands on: every stage that does not finish hands its
+tree on, with the cache or without it. A stage that started from fresh sources instead would spend
+13 minutes preparing them and then replay every step of the stages before it, cache hits and the
+steps the cache does not hold (Python, mojom, GN actions) alike: stage 2 of a cold official build
+took 48 minutes to get back to where stage 1 stopped, and each later stage would take longer.
+Packing, moving and unpacking a third of a build's tree took 14 minutes, and spares the next stage
+preparing the sources. The next stage checks that the files kept their mtimes to 100 ns, which siso
+builds on, before it builds.
 
 ### Secrets and variables
 
