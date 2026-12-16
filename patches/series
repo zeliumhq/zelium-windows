@@ -1,3 +1,8 @@
 # Windows-only zelium patches, applied after zeliumhq/zelium's own series.
 # Each must apply with --fuzz=0 on top of it (tools/patch_check.py checks that).
+
+# Chromium fixes newer than Helium's Chromium. Drop each once Helium's Chromium has it: --forward
+# then refuses it as already applied.
+upstream-fixes/backport-ts-library-in-files-response-file.patch
+
 zelium-windows/side-by-side-install.patch

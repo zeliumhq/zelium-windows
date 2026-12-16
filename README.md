@@ -42,6 +42,20 @@ gives Zelium its own: `%LOCALAPPDATA%\Zelium`, `HKCU\Software\Zelium`,
 `SOFTWARE\Policies\Zelium`. It belongs in zelium's own series; it is here until zelium builds
 for Windows itself.
 
+### Chromium fixes ahead of Helium
+
+`patches/upstream-fixes/` holds Chromium commits that Helium's Chromium does not have yet and
+that only a Windows build needs. Each goes once Helium moves to a Chromium that has it.
+
+- [backport-ts-library-in-files-response-file.patch](patches/upstream-fixes/backport-ts-library-in-files-response-file.patch)
+  ([crrev.com/c/8854196](https://chromium-review.googlesource.com/c/chromium/src/+/8854196)):
+  the command line of `//chrome/browser/resources/settings:build_ts` lists every settings
+  source and has outgrown Windows' 32,767 characters (33,357 in zelium's build), so siso
+  cannot start it. On a Windows host `ts_library()` now passes the list in a response file,
+  and siso's `typescript/ts_library` handler reads it from there. Helium's own Windows build
+  never meets the limit because NativeLink runs its TypeScript steps on Linux workers; zelium's
+  runs every step on the runner and only looks results up in the cache.
+
 ## GitHub Actions
 
 | Workflow | What it does |

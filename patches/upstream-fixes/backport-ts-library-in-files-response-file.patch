@@ -1,0 +1,170 @@
+From 71b6ccced713c2b11a202998299f4579d7c00a11 Mon Sep 17 00:00:00 2001
+From: mingmingtasd <mingming1.xu@intel.com>
+Date: Wed, 25 Nov 2026 22:08:19 -0800
+Subject: [PATCH] WebUI: Pass ts_library() in_files via a response file
+
+On Windows, a CreateProcess command line is limited to 32767 characters.
+The ts_library() action for //chrome/browser/resources/settings:build_ts
+has grown past that limit (about 32.9K characters, ~30K of which is the
+--in_files list), so any local Windows build of chrome now fails with:
+
+  ninja: fatal: CreateProcess: The parameter is incorrect.
+   (is the command line too long?)
+
+Siso local execution fails the same way ("The filename or extension is
+too long"). Only remote execution is unaffected, which is why the bots
+have not caught it.
+
+On Windows hosts, write in_files to a GN response file and pass its path
+to ts_library.py through a new --in_files_file flag. The script reads
+the file list from it, so the generated tsconfig is unchanged. This is
+keyed on host_os rather than on remote execution, since remote Windows
+builds can still fall back to local execution. Other hosts keep using
+--in_files.
+
+The Siso ts_library handler parses --in_files from the command line to
+compute remote inputs, so it now also reads the file list from the
+response file content when --in_files_file is present.
+
+Bug: 589420277
+Change-Id: Id8a5e83c856c409c891070ea083652d84c4b3458
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/8854196
+Reviewed-by: Fumitoshi Ukai <ukai@google.com>
+Reviewed-by: Demetrios Papadopoulos <dpapad@chromium.org>
+Commit-Queue: Xu, Mingming1 <mingming1.xu@intel.com>
+Cr-Commit-Position: refs/heads/main@{#1755374}
+(cherry picked from commit 71b6ccced713c2b11a202998299f4579d7c00a11)
+---
+ build/config/siso/typescript_all.star |  2 ++
+ tools/typescript/ts_library.gni       | 11 ++++++++++-
+ tools/typescript/ts_library.py        | 10 ++++++++++
+ tools/typescript/ts_library_test.py   | 28 +++++++++++++++++++++++----
+ 4 files changed, 46 insertions(+), 5 deletions(-)
+
+diff --git a/build/config/siso/typescript_all.star b/build/config/siso/typescript_all.star
+index 5c091c1..1edc8a0 100644
+--- a/build/config/siso/typescript_all.star
++++ b/build/config/siso/typescript_all.star
+@@ -189,6 +189,8 @@ def _ts_library(ctx, cmd):
+             out_dir = cmd.args[i + 1]
+         if arg == "--tsconfig_base":
+             tsconfig_base = cmd.args[i + 1]
++        if arg == "--in_files_file":
++            in_files.extend(str(cmd.rspfile_content).split())
+         if arg in ("--in_files", "--definitions", "--deps", "--path_mappings"):
+             flag = arg
+     root_dir = path.rel(gen_dir, root_dir)
+diff --git a/tools/typescript/ts_library.gni b/tools/typescript/ts_library.gni
+index 7d175cc..57694a1 100644
+--- a/tools/typescript/ts_library.gni
++++ b/tools/typescript/ts_library.gni
+@@ -78,7 +78,16 @@ template("ts_library") {
+     ]
+ 
+     if (defined(in_files)) {
+-      args += [ "--in_files" ] + in_files
++      # Pass via a response file to stay under the Windows command line limit.
++      if (host_os == "win") {
++        response_file_contents = in_files
++        args += [
++          "--in_files_file",
++          "{{response_file_name}}",
++        ]
++      } else {
++        args += [ "--in_files" ] + in_files
++      }
+     }
+ 
+     if (defined(path_mappings_file)) {
+diff --git a/tools/typescript/ts_library.py b/tools/typescript/ts_library.py
+index f357d34..6866c6a 100644
+--- a/tools/typescript/ts_library.py
++++ b/tools/typescript/ts_library.py
+@@ -7,6 +7,7 @@ import collections
+ import json
+ import os
+ import re
++import shlex
+ import sys
+ import io
+ import subprocess
+@@ -62,6 +63,7 @@ def main(argv):
+   parser.add_argument('--out_dir', required=True)
+   parser.add_argument('--tsconfig_base')
+   parser.add_argument('--in_files', nargs='*')
++  parser.add_argument('--in_files_file')
+   parser.add_argument('--manifest_excludes', nargs='*')
+   parser.add_argument('--definitions', nargs='*')
+   parser.add_argument('--composite', action='store_true')
+@@ -72,6 +74,14 @@ def main(argv):
+   parser.add_argument('--output_suffix', required=True)
+   args = parser.parse_args(argv)
+ 
++  if args.in_files_file:
++    assert args.in_files is None, (
++      '--in_files and --in_files_file are mutually exclusive.'
++    )
++    with open(args.in_files_file, 'r', encoding='utf-8') as f:
++      args.in_files = shlex.split(f.read())
++    assert args.in_files, f'No files listed in {args.in_files_file}.'
++
+   root_dir = os.path.relpath(args.root_dir, args.gen_dir).replace('\\', '/')
+   out_dir = os.path.relpath(args.out_dir, args.gen_dir).replace('\\', '/')
+ 
+diff --git a/tools/typescript/ts_library_test.py b/tools/typescript/ts_library_test.py
+index 27e57da..0f063c2 100644
+--- a/tools/typescript/ts_library_test.py
++++ b/tools/typescript/ts_library_test.py
+@@ -222,11 +222,20 @@ class TsLibraryTest(unittest.TestCase):
+     tsconfig = json.loads(tsconfig_contents)
+     self.assertFalse('skipLibCheck' in tsconfig['compilerOptions'])
+ 
+-  def _build_project4(self):
++  def _build_project4(self, use_in_files_file=False):
+     gen_dir = os.path.join(
+       self._out_folder, 'tools', 'typescript', 'tests', 'project4'
+     )
+ 
++    in_files = ['include.ts', 'exclude.ts']
++    if use_in_files_file:
++      in_files_file = os.path.join(self._out_folder, 'in_files.rsp')
++      with open(in_files_file, 'w', encoding='utf-8') as f:
++        f.write(' '.join(in_files))
++      in_files_args = ['--in_files_file', in_files_file]
++    else:
++      in_files_args = ['--in_files'] + in_files
++
+     # Build project4, which includes multiple TS files, only one of which should
+     # be included in the manifest.
+     ts_library.main(
+@@ -243,9 +252,7 @@ class TsLibraryTest(unittest.TestCase):
+         os.path.relpath(gen_dir, _CWD),
+         '--out_dir',
+         os.path.relpath(gen_dir, _CWD),
+-        '--in_files',
+-        'include.ts',
+-        'exclude.ts',
++        *in_files_args,
+         '--manifest_excludes',
+         'exclude.ts',
+       ]
+@@ -575,6 +582,19 @@ class TsLibraryTest(unittest.TestCase):
+ 
+     _assert_source_map_exists(os.path.join(gen_dir, 'foo.js'))
+ 
++  # Test case where |in_files| are passed via a response file, as done by
++  # ts_library.gni on Windows hosts.
++  def testInFilesFile(self):
++    self._out_folder = tempfile.mkdtemp(dir=_CWD)
++    gen_dir = self._build_project4(use_in_files_file=True)
++    self._assert_project4_output(gen_dir)
++
++    tsconfig = json.loads(self._read_file(gen_dir, 'tsconfig_build_ts.json'))
++    self.assertEqual(
++      ['include.ts', 'exclude.ts'],
++      [os.path.basename(f) for f in tsconfig['files']],
++    )
++
+ 
+ if __name__ == '__main__':
+   unittest.main()
