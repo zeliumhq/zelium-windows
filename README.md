@@ -20,7 +20,9 @@ helium-chromium; a helium-windows commit on another one is not used, however new
 5. Helium's domain substitution, not its name substitution, and the translations of Helium and
    zelium written by zelium's `scripts/apply_i18n.py`, as on Linux
    ([zelium_windows/strings.py](zelium_windows/strings.py) says why)
-6. helium-windows' version, resources and GN args, with Helium's updater left off
+6. helium-windows' version, resources and GN args, with Helium's updater left off, then zelium's
+   logo over Helium's with zelium's `scripts/apply_branding.py`, as on Linux
+   ([zelium_windows/branding.py](zelium_windows/branding.py))
 7. `autoninja chrome setup mini_installer`
 
 `package.py` signs the build when signing credentials are set and makes:

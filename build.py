@@ -27,7 +27,8 @@ from pathlib import Path
 
 # Puts helium-windows and helium-chromium/utils on sys.path.
 import zelium_windows  # pylint: disable=unused-import
-from zelium_windows import ZELIUM_DIR, gn_args, patching, pgo, remote_cache, retry, stage, strings
+from zelium_windows import (ZELIUM_DIR, branding, gn_args, patching, pgo, remote_cache, retry,
+                            stage, strings)
 
 # pylint: disable=wrong-import-order
 from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
@@ -123,6 +124,11 @@ def prepare_source(args, revision):
         sys.exit(f'error: {error}')
     source.set_version()
     source.copy_resources()
+    # zelium's logo over the one helium-windows' resources put in (zelium_windows/branding.py).
+    try:
+        branding.apply_branding(SOURCE_TREE, args.zelium)
+    except branding.BrandingError as error:
+        sys.exit(f'error: {error}')
     remoteexec.configure()
     _REVISION_STAMP.write_text(revision + '\n', encoding='utf-8')
     _PATH_STAMP.write_text(f'{SOURCE_TREE}\n', encoding='utf-8')
