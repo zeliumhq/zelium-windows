@@ -50,7 +50,8 @@ outputs:
     value: ${{ steps.build.outputs.package-here }}
   tree-saved:
     description: The tree is saved as the artifact zelium-tree-<arch> for the next job
-    value: ${{ steps.saved.outcome == 'success' }}
+    # outcome, not conclusion: the first upload's conclusion is success even when it failed.
+    value: ${{ steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success' }}
   manifest:
     description: The stage's cache manifest is saved as the artifact zelium-cache-manifest-<arch>
     value: ${{ steps.manifest.outcome == 'success' }}
@@ -398,7 +399,11 @@ runs:
         compression-level: 0
         overwrite: true
 
+    # The last step of the stage: tree-saved is read from the two uploads, not written by a step
+    # after them. A windows-2025 runner once failed to find pwsh for a step that only reported
+    # the upload, 5 hours into a stage whose tree it had already uploaded.
     - name: Upload the tree again
+      id: upload-retry
       if: steps.upload.outcome == 'failure'
       uses: actions/upload-artifact@v4
       with:
@@ -408,11 +413,3 @@ runs:
         retention-days: 1
         compression-level: 0
         overwrite: true
-
-    - name: Hand the tree on
-      id: saved
-      if: steps.pack.outcome == 'success'
-      shell: pwsh
-      env:
-        ARCH: ${{ inputs.arch }}
-      run: Write-Host "The next job continues this tree (zelium-tree-$env:ARCH)"

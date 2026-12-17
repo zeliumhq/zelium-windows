@@ -40,7 +40,8 @@ inputs:
 outputs:
   packaged:
     description: 'true once the packages are uploaded'
-    value: ${{ steps.done.outputs.packaged }}
+    # outcome, not conclusion: the first upload's conclusion is success even when it failed.
+    value: ${{ steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success' }}
 runs:
   using: composite
   steps:
@@ -125,7 +126,10 @@ runs:
         compression-level: 0
         overwrite: true
 
+    # The last step, as in the stage action: packaged is read from the two uploads, so that no
+    # step after them (and no pwsh the runner might not find) can fail a job that uploaded.
     - name: Upload the packages again
+      id: upload-retry
       if: steps.upload.outcome == 'failure'
       uses: actions/upload-artifact@v4
       with:
@@ -135,8 +139,3 @@ runs:
         retention-days: 7
         compression-level: 0
         overwrite: true
-
-    - name: Done
-      id: done
-      shell: pwsh
-      run: '"packaged=true" >> $env:GITHUB_OUTPUT'

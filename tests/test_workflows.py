@@ -277,6 +277,90 @@ class TreeHandoffTest(unittest.TestCase):
         self.assertLess(self.order.index('Build'), self.order.index('Pack the tree'))
 
 
+OUTCOME_TERM = re.compile(r"^steps\.([A-Za-z0-9_-]+)\.outcome == '([a-z]+)'$")
+
+
+def output_value(text, name):
+    """The expression in ${{ }} of an action's output"""
+    block = re.search(r'^  ' + re.escape(name) + r':\n((?:    .*\n)+)', text, re.MULTILINE)
+    if not block:
+        return None
+    value = re.search(r'^    value: \$\{\{ (.*) \}\}$', block[1], re.MULTILINE)
+    return value[1] if value else None
+
+
+def step_id(step):
+    match = re.search(r'^      id: (\S+)$', step, re.MULTILINE)
+    return match[1] if match else None
+
+
+class UploadIsLastTest(unittest.TestCase):
+    """A job that uploaded its tree or packages cannot fail after the upload
+
+    Their outputs are read from the uploads' outcomes, and no step runs after them: a stage once
+    failed 5 hours in, its tree uploaded, because the runner could not find pwsh for a step that
+    only reported the upload.
+    """
+
+    # The action, its output, the upload, the second try at it
+    UPLOADS = (
+        (STAGE_DIR, 'tree-saved', 'Upload the tree', 'Upload the tree again'),
+        (GITHUB_DIR / 'actions' / 'package', 'packaged', 'Upload the packages',
+         'Upload the packages again'),
+    )
+
+    # The two uploads' outcomes (the runner's steps.<id>.outcome) and the output's value
+    CASES = (
+        ('uploaded', 'success', 'skipped', True),
+        ('uploaded again', 'failure', 'success', True),
+        ('both failed', 'failure', 'failure', False),
+        ('nothing to upload', 'skipped', 'skipped', False),
+        ('cancelled', 'cancelled', 'skipped', False),
+    )
+
+    def test_upload_is_the_last_step(self):
+        for action, _, upload, retry in self.UPLOADS:
+            with self.subTest(action=action.name):
+                found = steps((action / 'action.yml').read_text())
+                order = list(found)
+                self.assertEqual(order[-1], retry)
+                self.assertEqual(order.index(retry), order.index(upload) + 1)
+                for name in (upload, retry):
+                    self.assertIn('uses: actions/upload-artifact@', found[name])
+                    self.assertNotRegex(found[name], r'(?m)^      (shell|run):')
+
+    def test_second_try_after_a_failed_first(self):
+        for action, _, upload, retry in self.UPLOADS:
+            with self.subTest(action=action.name):
+                found = steps((action / 'action.yml').read_text())
+                self.assertIn('continue-on-error: true', found[upload])
+                self.assertIn(f"if: steps.{step_id(found[upload])}.outcome == 'failure'",
+                              found[retry])
+                # A second failure fails the job.
+                self.assertNotIn('continue-on-error', found[retry])
+
+    def test_output_is_read_from_the_uploads(self):
+        for action, output, upload, retry in self.UPLOADS:
+            text = (action / 'action.yml').read_text()
+            found = steps(text)
+            ids = {name: step_id(found[name]) for name in (upload, retry)}
+            expression = output_value(text, output) or ''
+            terms = [OUTCOME_TERM.match(term) for term in expression.split(' || ')]
+            with self.subTest(action=action.name):
+                self.assertTrue(all(ids.values()), ids)
+                # A failed first try's conclusion is success (continue-on-error).
+                self.assertNotIn('conclusion', expression)
+                self.assertTrue(all(terms), f'{output}: {expression!r}')
+                self.assertEqual({term[1] for term in terms}, set(ids.values()))
+            if not all(terms) or not all(ids.values()):
+                continue
+            for case, first, second, expected in self.CASES:
+                with self.subTest(action=action.name, case=case):
+                    outcomes = {ids[upload]: first, ids[retry]: second}
+                    self.assertEqual(any(outcomes[term[1]] == term[2] for term in terms),
+                                     expected)
+
+
 class RunScriptTest(unittest.TestCase):
 
     def test_no_expressions_in_scripts(self):
