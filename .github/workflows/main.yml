@@ -44,6 +44,13 @@ on:
           of such a commit only reads it. Any other zelium commit builds without it, as does off.
         type: boolean
         default: true
+      thinlto-check:
+        description: >-
+          Check the linker's ThinLTO cache (README.md, "ThinLTO cache") when the build links with a
+          restored one: auto until three checks in a row passed, then once a week
+        type: choice
+        options: [auto, always, never]
+        default: auto
 
 permissions:
   contents: read
@@ -56,6 +63,7 @@ jobs:
       zelium-sha: ${{ steps.resolve.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
+      warm-key: ${{ steps.resolve.outputs.warm-key }}
       arches: ${{ steps.resolve.outputs.arches }}
       runs-on: ${{ steps.resolve.outputs.runs-on }}
     steps:
@@ -101,6 +109,9 @@ jobs:
           sha=$(git -C zelium rev-parse HEAD)
           version=$(python3 helium-windows/helium-chromium/utils/helium_version.py --print \
             --tree helium-windows/helium-chromium --platform-tree helium-windows)
+          # The manifests of a cache warm-up of this Helium (warm-helium-cache.yml) are in slots
+          # named by its version and its helium-chromium commit.
+          helium_chromium=$(git -C helium-windows/helium-chromium rev-parse HEAD)
           case "$ARCH" in
             both) arches='["x64","arm64"]' ;;
             *) arches="[\"$ARCH\"]" ;;
@@ -113,6 +124,7 @@ jobs:
             echo "sha=$sha"
             echo "version=$version"
             echo "tag=$version-${sha:0:8}"
+            echo "warm-key=$version-${helium_chromium:0:12}"
             echo "arches=$arches"
             echo "runs-on=$runs_on"
           } >> "$GITHUB_OUTPUT"
@@ -145,8 +157,12 @@ jobs:
     name: Set up the remote cache
     needs: prepare
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read  # the ThinLTO cache plan reads the jobs of earlier runs
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
+      thinlto-check: ${{ steps.thinlto-plan.outputs.check }}
       proxy-sha256-windows: ${{ steps.build-proxy.outputs.sha256-windows }}
       proxy-sha256-linux: ${{ steps.build-proxy.outputs.sha256-linux }}
     steps:
@@ -212,6 +228,73 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Remote cache: $mode ($why)"
           echo "Remote cache: **$mode** ($why)" >> "$GITHUB_STEP_SUMMARY"
+
+      # Whether a build that links with a restored ThinLTO cache checks it (README.md, "ThinLTO
+      # cache"): the package job then links chrome.dll once more without it and compares. auto
+      # checks until three checks in a row (the step names of build-steps.yml's thinlto job in this
+      # workflow's earlier runs on main, newest first) passed, and once the newest of them is a week
+      # old; a check that found differences starts the count over. Only builds that publish the
+      # cache check it; when the runs cannot be read, the build checks.
+      - name: Plan the ThinLTO cache check
+        id: thinlto-plan
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          PROFILE: ${{ inputs.profile }}
+          THINLTO_CHECK: ${{ inputs.thinlto-check }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          decide() {
+            echo "check=$1" >> "$GITHUB_OUTPUT"
+            echo "ThinLTO cache check: $1 ($2)"
+            echo "ThinLTO cache check: **$1** ($2)" >> "$GITHUB_STEP_SUMMARY"
+          }
+          if [ "$MODE" != write ] || [ "$PROFILE" != official ]; then
+            decide false "only official builds that write the cache publish a ThinLTO cache"
+            exit 0
+          fi
+          case "$THINLTO_CHECK" in
+            always) decide true "asked for"; exit 0 ;;
+            never) decide false "asked not to"; exit 0 ;;
+            auto) ;;
+            *) echo "::error::thinlto-check must be auto, always or never"; exit 1 ;;
+          esac
+          want=3
+          max_age=$((7 * 24 * 3600))
+          if ! workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id) ||
+             ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&status=completed&per_page=40" \
+               --jq '.workflow_runs[].id'); then
+            decide true "the earlier runs could not be read"
+            exit 0
+          fi
+          streak=0
+          newest=
+          for run in $runs; do
+            [ "$run" != "$GITHUB_RUN_ID" ] || continue
+            if ! verdicts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.name | endswith("Publish the ThinLTO cache")) | .steps[]
+                  | select(.conclusion == "success" and (.name == "ThinLTO cache check passed" or .name == "ThinLTO cache check found differences"))
+                  | [.name, .completed_at] | @tsv'); then
+              decide true "the jobs of run $run could not be read"
+              exit 0
+            fi
+            while IFS=$'\t' read -r name completed; do
+              case "$name" in
+                'ThinLTO cache check passed')
+                  streak=$((streak + 1))
+                  [ -n "$newest" ] || newest=$completed
+                  ;;
+                'ThinLTO cache check found differences') break 2 ;;
+              esac
+            done <<< "$verdicts"
+            [ "$streak" -lt "$want" ] || break
+          done
+          if [ "$streak" -lt "$want" ]; then
+            decide true "$streak of $want checks in a row have passed"
+          elif [ $(($(date +%s) - $(date -d "$newest" +%s))) -gt "$max_age" ]; then
+            decide true "the newest check passed on $newest, over a week ago"
+          else
+            decide false "$streak checks in a row passed, the newest on $newest"
+          fi
 
       # From zelium's main, whatever commit is built: a branch never supplies the proxy's code.
       - name: Check out reapi-trust-proxy
@@ -292,6 +375,8 @@ jobs:
       cache: ${{ needs.cache.outputs.mode }}
       proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
       proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
+      warm-key: ${{ needs.prepare.outputs.warm-key }}
+      thinlto-check: ${{ needs.cache.outputs.thinlto-check }}
 
   publish:
     name: Publish

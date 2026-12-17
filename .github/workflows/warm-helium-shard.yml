@@ -1,0 +1,297 @@
+name: Warm up the cache (one shard)
+
+# One shard of the cache warm-up (warm-helium-cache.yml, README.md "Cache warm-up"): prepares the
+# tree of zelium on a newer Helium (build.py --warm), compiles this shard's share of its compiles
+# with zelium's remote cache in write mode, and publishes the manifest of what it compiled in the
+# slot win-x64-official.helium-<version>-<helium-chromium commit>.shard-<n>, which only a build of
+# exactly that Helium looks at.
+#
+# Who may do what, as in build-steps.yml:
+# - compile runs the build's code (zelium's main, Helium at a release) on a GitHub-hosted Windows
+#   runner, beside the proxy that holds the cache's key: contents: read, nothing to sign with.
+# - publish (GitHub-hosted, no build code, main only) checks, attests and publishes the manifest
+#   that compile saved. This workflow is the signer that the builds check the warm-up's manifests
+#   against: warm-helium-shard.yml on refs/heads/main, on a GitHub-hosted runner.
+
+on:
+  workflow_call:
+    inputs:
+      shard:
+        description: This shard's number, 1 to shards
+        required: true
+        type: number
+      shards:
+        description: How many shards the compiles are split into, at most 16
+        required: true
+        type: number
+      warm-key:
+        description: <Helium version>-<12 hex digits of its helium-chromium commit>
+        required: true
+        type: string
+      helium-commit:
+        description: The helium-windows commit of the release
+        required: true
+        type: string
+      zelium-sha:
+        description: The zeliumhq/zelium commit (main's)
+        required: true
+        type: string
+      proxy-sha256-windows:
+        description: SHA-256 of reapi-trust-proxy.exe from the warm-up's cache job
+        required: true
+        type: string
+      proxy-sha256-linux:
+        description: SHA-256 of reapi-trust-proxy from the warm-up's cache job
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  WARM_SLOT: win-x64-official.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
+
+jobs:
+  compile:
+    name: Compile
+    runs-on: windows-2025
+    timeout-minutes: 360
+    outputs:
+      manifest: ${{ steps.manifest.outcome == 'success' }}
+    steps:
+      - name: Check the inputs
+        shell: bash
+        env:
+          KEY: ${{ inputs.warm-key }}
+          COMMIT: ${{ inputs.helium-commit }}
+          ZELIUM_SHA: ${{ inputs.zelium-sha }}
+        run: |
+          if ! [[ "$KEY" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}-[0-9a-f]{12}$ ]] \
+              || ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$ZELIUM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::warm-key, helium-commit or zelium-sha is malformed"
+            exit 1
+          fi
+
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # In place of the helium-windows this repository pins: the release's, and the helium-chromium
+      # it pins. Before prepare-environment copies the checkout to the build drive.
+      - name: Check out Helium ${{ inputs.warm-key }}
+        shell: pwsh
+        env:
+          COMMIT: ${{ inputs.helium-commit }}
+          KEY: ${{ inputs.warm-key }}
+        run: |
+          . ./.github/actions/retry.ps1
+          Invoke-WithRetry 'Fetching helium-windows' {
+            git -C helium-windows fetch --depth 1 origin $env:COMMIT
+          }
+          git -C helium-windows checkout --quiet --detach $env:COMMIT
+          if ($LASTEXITCODE) { throw "helium-windows has no commit $env:COMMIT" }
+          Invoke-WithRetry 'Checking out helium-chromium' {
+            git -C helium-windows submodule update --init --recursive --force --depth 1
+          }
+          $chromium = git -C helium-windows/helium-chromium rev-parse HEAD
+          $want = ($env:KEY -split '-')[-1]
+          if (-not $chromium.StartsWith($want)) {
+            throw "helium-windows $env:COMMIT pins helium-chromium $chromium, not $want"
+          }
+          git -C helium-windows submodule status --recursive
+
+      - uses: ./.github/actions/prepare-environment
+        with:
+          zelium-sha: ${{ inputs.zelium-sha }}
+          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+
+      - name: Download the cache proxy
+        uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: ${{ runner.temp }}\zelium-cache\bin
+
+      # The shard's slot, signed by this workflow: a shard that ran before (a re-run) left a
+      # manifest there, which this one loads and adds to.
+      - name: Start the cache proxy
+        id: cache-start
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PROXY_SHA256: ${{ inputs.proxy-sha256-windows }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          . ./.github/actions/stage/remote-cache.ps1
+          Start-ReapiProxy write $env:WARM_SLOT $WarmSigner
+          exit 0
+
+      - name: Remove the cache credentials
+        if: always()
+        shell: pwsh
+        run: |
+          . ./.github/actions/stage/remote-cache.ps1
+          Remove-CacheCredentials
+
+      - name: Check the cache proxy
+        shell: pwsh
+        run: |
+          . ./.github/actions/stage/remote-cache.ps1
+          Assert-ProxyServing
+
+      - name: Compile shard ${{ inputs.shard }} of ${{ inputs.shards }}
+        id: build
+        shell: pwsh
+        working-directory: ${{ env.ZELIUM_ROOT }}
+        env:
+          SHARD: ${{ inputs.shard }}/${{ inputs.shards }}
+          SISO_REAPI_ADDRESS: ${{ steps.cache-start.outputs.address }}
+          ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode }}
+        run: |
+          $started = [long]$env:ZELIUM_JOB_STARTED_AT
+          # Leave 25 minutes to stop siso (5 at most, see zelium_windows/stage.py), save the
+          # manifest and upload it: the shard publishes what it compiled even when its time ran out.
+          $env:ZELIUM_STAGE_SECONDS = 360 * 60 - 25 * 60
+          python build.py --ci $started --profile official --warm $env:SHARD
+          $code = $LASTEXITCODE
+          if ($code -ne 0 -and $code -ne 42) { throw "build.py failed: $code" }
+          $finished = $code -eq 0
+          "finished=$("$finished".ToLower())" >> $env:GITHUB_OUTPUT
+          $build = Join-Path $env:ZELIUM_ROOT 'helium-windows\build'
+          foreach ($name in 'zelium-warm.json', 'zelium-warm-stats.json') {
+            $path = Join-Path $build $name
+            if (Test-Path $path) { Copy-Item $path (Join-Path $env:RUNNER_TEMP $name) }
+          }
+          Write-Host "Shard $env:SHARD $(if ($finished) { 'compiled all of its share' } else { 'ran out of time' })"
+          exit 0
+
+      - name: Stop the cache proxy
+        id: cache-stop
+        if: always() && steps.cache-start.outcome == 'success'
+        shell: pwsh
+        env:
+          CACHE_MODE: ${{ steps.cache-start.outputs.mode }}
+          CACHE_BASE: ${{ steps.cache-start.outputs.base }}
+        run: |
+          . ./.github/actions/stage/remote-cache.ps1
+          Stop-ReapiProxy $env:CACHE_MODE $env:CACHE_BASE
+          exit 0
+
+      - name: Save the cache manifest
+        id: manifest
+        if: steps.cache-stop.outputs.manifest-ready == 'true' && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zelium-warm-manifest-${{ inputs.shard }}
+          path: ${{ runner.temp }}\zelium-cache\ac.new.zst
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+      - name: Report
+        if: always()
+        shell: bash
+        env:
+          FINISHED: ${{ steps.build.outputs.finished }}
+          WRITES: ${{ steps.cache-stop.outputs.writes }}
+          MISMATCHES: ${{ steps.cache-stop.outputs.mismatches }}
+          MANIFEST: ${{ steps.manifest.outcome }}
+          SHARD: ${{ inputs.shard }}
+        run: |
+          stats="$RUNNER_TEMP/zelium-warm-stats.json"
+          report="$RUNNER_TEMP/zelium-warm.json"
+          {
+            echo "### Warm-up shard ${SHARD}: \`${WARM_SLOT}\`"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            if [ -f "$stats" ]; then
+              echo "| Compiles | $(jq -r '"\(.shard_compiles[.shard - 1]) of \(.compiles) (per shard: \(.shard_compiles | join(" ")))"' "$stats") |"
+            fi
+            if [ -f "$report" ]; then
+              echo "| zelium's patched files | $(jq -r '"\(.applied | length) applied, \(.skipped | length) left as Helium has them, \(.new_files) new"' "$report") |"
+            fi
+            echo "| Compiled all of them | ${FINISHED:-no} |"
+            echo "| Results stored | ${WRITES:-?} (digest mismatches: ${MISMATCHES:-?}) |"
+            echo "| Manifest saved for publishing | ${MANIFEST:-no} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Runs none of the build's code; the only job with a GitHub OIDC token. As build-steps.yml's
+  # cache-N jobs: checks the proxy binary and the manifest's format and slot, attests it, and only
+  # then publishes it.
+  publish:
+    name: Publish the cache manifest
+    needs: compile
+    if: needs.compile.outputs.manifest == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-warm-manifest-${{ inputs.shard }}
+          path: manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      - name: Check the manifest
+        env:
+          PROXY_SHA256: ${{ inputs.proxy-sha256-linux }}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$WARM_SLOT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: manifest/ac.new.zst
+      - name: Publish the manifest
+        env:
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: |
+          # GitHub masks the secret's exact value (grpcs://host:port), but a network error names
+          # the server as host:port or host.
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \[*) host=${hostport#\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          for attempt in 1 2 3 4; do
+            proxy/reapi-trust-proxy push-manifest -slot "$WARM_SLOT" -in manifest/ac.new.zst \
+              -upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt" \
+              -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key" && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Publishing the cache manifest failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done

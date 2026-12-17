@@ -162,6 +162,46 @@ def steps(text):
     return found
 
 
+class WarmUpTest(unittest.TestCase):
+    """warm-helium-shard.yml signs only from a job without build code, on main"""
+
+    def setUp(self):
+        self.text = (GITHUB_DIR / 'workflows' / 'warm-helium-shard.yml').read_text()
+        self.jobs = jobs(self.text.split('\njobs:\n', 1)[1])
+
+    def test_only_publish_signs(self):
+        self.assertEqual(sorted(self.jobs), ['compile', 'publish'])
+        self.assertNotIn('id-token', self.jobs['compile'])
+        self.assertNotIn('attestations: write', self.jobs['compile'])
+        self.assertIn('permissions:\n  contents: read\n', self.text)
+        publish = self.jobs['publish']
+        self.assertIn('runs-on: ubuntu-latest', publish)
+        self.assertIn("github.ref == 'refs/heads/main'", publish)
+        self.assertNotIn('actions/checkout', publish)
+
+    def test_inspects_before_signing(self):
+        publish = self.jobs['publish']
+        inspect = publish.index('reapi-trust-proxy inspect -in manifest/ac.new.zst '
+                                '-expected-slot "$WARM_SLOT"')
+        attest = publish.index('uses: actions/attest-build-provenance@')
+        self.assertLess(publish.index('sha256sum -c -'), inspect)
+        self.assertLess(inspect, attest)
+        self.assertLess(attest, publish.index('push-manifest -slot "$WARM_SLOT"'))
+
+    def test_shards_check_their_own_signer(self):
+        script = (STAGE_DIR / 'remote-cache.ps1').read_text()
+        self.assertIn("$WarmSigner = 'warm-helium-shard.yml'", script)
+        self.assertIn('Start-ReapiProxy write $env:WARM_SLOT $WarmSigner', self.jobs['compile'])
+        # Builds verify the shards' manifests against the shards' signer, never their own.
+        warm = script.split('function Get-WarmManifests', 1)[1].split('\nfunction ', 1)[0]
+        self.assertIn('Get-CacheSigner $WarmSigner', warm)
+        self.assertIn("-expected-slot $warmSlot", warm)
+
+    def test_dispatch_runs_on_main_only(self):
+        text = (GITHUB_DIR / 'workflows' / 'warm-helium-cache.yml').read_text()
+        self.assertIn('if [ "$GITHUB_REF" != refs/heads/main ]; then', text)
+
+
 class CacheProxyStepsTest(unittest.TestCase):
     """The stage's proxy is started in one step and serves siso in a later one"""
 
@@ -232,6 +272,93 @@ class CacheProxyScriptTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertFalse([line for line in lines if line.startswith(f'{name}=')])
                 self.assertNotIn(value, result.stdout)
+
+    def test_warm_manifests(self):
+        with tempfile.TemporaryDirectory() as fake:
+            fake = Path(fake)
+            # Shards 1 and 3 are main's, 2 is not signed, 4 says it is another slot, 5 to 16 are
+            # missing.
+            (fake / 'proxy').write_text('''#!/bin/bash
+case "$1" in
+  pull-manifest)
+    slot=$3 out=$5
+    case "$slot" in
+      *.shard-1 | *.shard-3) printf '%s' "$slot" > "$out" ;;
+      *.shard-2) printf bad > "$out" ;;
+      *.shard-4) printf other > "$out" ;;
+      *) echo "missing slot=$slot" ;;
+    esac ;;
+  inspect) [ "$(cat "$3")" = "$5" ] ;;
+  *) exit 2 ;;
+esac
+''')
+            (fake / 'gh').write_text('''#!/bin/bash
+[ "$1 $2" = "attestation verify" ] || exit 2
+case "$*" in *"--signer-workflow zeliumhq/zelium-windows/.github/workflows/warm-helium-shard.yml@refs/heads/main "*) ;; *) echo "policy verification failed"; exit 1 ;; esac
+if [ "$(cat "$3")" = bad ]; then echo "no attestations found"; exit 1; fi
+''')
+            for name in ('proxy', 'gh'):
+                (fake / name).chmod(0o755)
+            result = self.pwsh(
+                f"$CacheProxy = '{fake / 'proxy'}'\n"
+                "$r = Get-WarmManifests 'win-x64-official' '0.23.3.1-0123456789ab' @('-upstream', 'x')\n"
+                "'ARGS ' + ($r.Args -join '|')\n'NOTE ' + $r.Note\n"
+                "$s = Get-WarmManifests 'win-x64-official' '' @()\n'EMPTY ' + $s.Args.Count\n"
+                "$t = Get-WarmManifests 'win-x64-official' 'not-a-key' @()\n'BAD ' + $t.Args.Count",
+                {'PATH': f'{fake}:{os.environ["PATH"]}',
+                 'GITHUB_REPOSITORY': 'zeliumhq/zelium-windows'})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            args = next(line for line in lines if line.startswith('ARGS ')).split(' ', 1)[1]
+            slot = 'win-x64-official.helium-0.23.3.1-0123456789ab.shard-'
+            parts = args.split('|')
+            self.assertEqual(parts[0::2], ['-load-ac-slot', '-load-ac-slot'])
+            self.assertEqual([p.split('=', 1)[0] for p in parts[1::2]], [f'{slot}1', f'{slot}3'])
+            self.assertTrue(parts[1].endswith('warm-1.zst'), parts[1])
+            self.assertIn('NOTE 2 verified (signed by zeliumhq/zelium-windows/.github/workflows/'
+                          'warm-helium-shard.yml@refs/heads/main) for Helium 0.23.3.1-0123456789ab',
+                          lines)
+            self.assertIn('EMPTY 0', lines)
+            self.assertIn('BAD 0', lines)
+
+    def test_thinlto_archive(self):
+        """Get-ThinltoArchive hands build.py only what build-steps.yml on main signed"""
+        with tempfile.TemporaryDirectory() as fake:
+            fake = Path(fake)
+            (fake / 'proxy').write_text('''#!/bin/bash
+[ "$1" = pull-file ] && [ "$3" = win-x64-official.thinlto ] || exit 2
+case "$FAKE_THINLTO" in
+  signed | bad) printf '%s' "$FAKE_THINLTO" > "$5" ;;
+  reset) printf zelium-thinlto-reset-1 > "$5" ;;
+  missing) echo "missing slot=$3" ;;
+  *) exit 1 ;;
+esac
+''')
+            (fake / 'gh').write_text('''#!/bin/bash
+[ "$1 $2" = "attestation verify" ] || exit 2
+case "$*" in *"--signer-workflow zeliumhq/zelium-windows/.github/workflows/build-steps.yml@refs/heads/main "*) ;; *) echo "policy verification failed"; exit 1 ;; esac
+if [ "$(cat "$3")" = bad ]; then echo "no attestations found"; exit 1; fi
+''')
+            for name in ('proxy', 'gh'):
+                (fake / name).chmod(0o755)
+            out = fake / 'out' / 'restore.tar.zst'
+            for case, status in (('signed', 'verified'), ('bad', 'unverified'),
+                                 ('reset', 'reset'), ('missing', 'missing'),
+                                 ('fail', 'unreachable')):
+                with self.subTest(case=case):
+                    result = self.pwsh(
+                        f"$CacheProxy = '{fake / 'proxy'}'\n"
+                        "function Start-Sleep {}\n"
+                        f"$r = Get-ThinltoArchive 'win-x64-official' '{out}' @('-upstream', 'x')\n"
+                        "'STATUS ' + $r.Status",
+                        {'PATH': f'{fake}:{os.environ["PATH"]}', 'FAKE_THINLTO': case,
+                         'GITHUB_REPOSITORY': 'zeliumhq/zelium-windows'})
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(f'STATUS {status}', result.stdout.splitlines())
+                    self.assertEqual(out.exists(), case == 'signed')
+                    if case == 'signed':
+                        self.assertEqual(out.read_text(), 'signed')
+                        out.unlink()
 
     def test_check_fails_at_once_without_a_proxy(self):
         result = self.pwsh('Assert-ProxyServing')
@@ -380,3 +507,98 @@ class RunScriptTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ThinltoStepsTest(unittest.TestCase):
+    """The stage action's ThinLTO cache steps (zelium_windows/thinlto.py)"""
+
+    def setUp(self):
+        self.text = (STAGE_DIR / 'action.yml').read_text()
+        self.steps = steps(self.text)
+        self.order = list(self.steps)
+
+    def test_order(self):
+        names = ('Start the cache proxy', 'Build', 'Check the ThinLTO cache', 'Stop the cache proxy',
+                 'Note the ThinLTO cache', 'Pack the ThinLTO cache', 'Upload the ThinLTO cache',
+                 'Pack the tree')
+        self.assertEqual([self.order.index(name) for name in names],
+                         sorted(self.order.index(name) for name in names))
+
+    def test_published_only_from_a_clean_write(self):
+        condition = TreeHandoffTest.condition(self.steps['Pack the ThinLTO cache'])
+        self.assertIn("steps.cache-start.outputs.mode == 'write'", condition)
+        self.assertIn("steps.build.outputs.finished == 'true'", condition)
+        # Not after the proxy saw a blob that did not match its digest.
+        self.assertIn("steps.cache-stop.outcome == 'success'", condition)
+        for name in ('Note the ThinLTO cache', 'Pack the ThinLTO cache', 'Upload the ThinLTO cache',
+                     'Check the ThinLTO cache'):
+            with self.subTest(step=name):
+                self.assertIn('continue-on-error: true', self.steps[name])
+
+    def test_restored_only_in_the_first_stage(self):
+        start = self.steps['Start the cache proxy']
+        self.assertIn("inputs.restore != 'true'", start)
+        self.assertIn('$BuildSigner $env:CACHE_WARM_KEY $env:THINLTO_OUT', start)
+        build = self.steps['Build']
+        self.assertIn("ZELIUM_THINLTO_ARCHIVE: >-\n          ${{ steps.cache-start.outputs.thinlto == 'verified'",
+                      build)
+        script = (STAGE_DIR / 'remote-cache.ps1').read_text()
+        fetch = script.split('function Get-ThinltoArchive', 1)[1].split('\nfunction ', 1)[0]
+        self.assertIn('Get-CacheSigner $BuildSigner', fetch)
+        self.assertIn('-max-size $ThinltoMaxSize', fetch)
+
+    def test_a_checked_build_is_packaged_after_the_check(self):
+        build = self.steps['Build']
+        self.assertIn('$packageHere = $finished -and -not $checkThere', build)
+        check = self.steps['Check the ThinLTO cache']
+        self.assertLess(check.index('thinlto.py aside'), check.index('python build.py'))
+        self.assertLess(check.index('python build.py'), check.index('thinlto.py verdict'))
+        self.assertIn('thinlto.py put-back', check)
+
+
+class ThinltoJobTest(unittest.TestCase):
+    """build-steps.yml's thinlto job signs only an archive it checked, from main"""
+
+    def setUp(self):
+        self.jobs = jobs(BUILD_STEPS_YML.read_text().split('\njobs:\n', 1)[1])
+        self.job = self.jobs['thinlto']
+
+    def test_only_jobs_without_build_code_sign(self):
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                signs = 'id-token: write' in job
+                self.assertEqual(signs, name == 'thinlto' or name.startswith('cache-'))
+                if signs:
+                    self.assertIn('runs-on: ubuntu-latest', job)
+                    self.assertNotIn('submodules', job)
+
+    def test_condition(self):
+        hosted = json.dumps(list(gen_build_steps.HOSTED_RUNNERS), separators=(',', ':'))
+        condition = ' '.join(self.job.split('    if: >-\n', 1)[1].split('\n    runs-on:', 1)[0].split())
+        self.assertIn("inputs.cache == 'write'", condition)
+        self.assertIn("github.ref == 'refs/heads/main'", condition)
+        self.assertIn(f"contains(fromJSON('{hosted}'), fromJSON(inputs.runs-on))", condition)
+
+    def test_checks_before_signing(self):
+        job = self.job
+        digest = job.index('printf \'%s  %s\\n\' "$ARCHIVE_SHA256" thinlto.tar.zst | sha256sum -c -')
+        check = job.index('python3 zelium_windows/thinlto.py check thinlto.tar.zst "$SLOT"')
+        attest = job.index('uses: actions/attest-build-provenance@')
+        publish = job.index('push-file -slot "$SLOT" -in thinlto.tar.zst')
+        self.assertLess(digest, check)
+        self.assertLess(check, attest)
+        self.assertLess(attest, publish)
+        script = [block for _, block in run_blocks(job) if 'push-file' in block][0]
+        self.assertLess(script.index('::add-mask::'), script.index('push-file'))
+        # Replaces only the archive this build restored.
+        self.assertLess(script.index('stat-file -slot "$SLOT"'),
+                        script.index('push-file -slot "$SLOT" -in thinlto.tar.zst'))
+
+    def test_plan_reads_the_verdict_steps(self):
+        main = MAIN_YML.read_text()
+        for name in ('ThinLTO cache check passed', 'ThinLTO cache check found differences'):
+            with self.subTest(step=name):
+                self.assertIn(f'- name: {name}\n', self.job)
+                self.assertIn(f'"{name}"', main)
+        self.assertIn('endswith("Publish the ThinLTO cache")', main)
+        self.assertIn('name: Publish the ThinLTO cache\n', self.job)

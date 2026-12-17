@@ -24,10 +24,22 @@ $CacheProcessFile = Join-Path $CacheDir 'proxy.process.json'
 $CacheLoaded = Join-Path $CacheDir 'ac.zst'
 $CacheSaved = Join-Path $CacheDir 'ac.new.zst'
 
-function Get-CacheSigner {
-  # The job that signs a manifest runs in the reusable build-steps.yml, which is therefore the
-  # signer workflow (main.yml is only its caller), and only main's are trusted.
-  "$env:GITHUB_REPOSITORY/.github/workflows/build-steps.yml@refs/heads/main"
+# The workflow whose jobs sign a slot's manifests. A build's slot: build-steps.yml, whose cache-N
+# jobs sign (main.yml is only its caller). A warm-up shard's (warm-helium-shard.yml): its publish
+# job. Only main's are trusted.
+$BuildSigner = 'build-steps.yml'
+$WarmSigner = 'warm-helium-shard.yml'
+# A warm-up has at most this many shards (warm-helium-cache.yml), each with a slot of its own.
+$WarmMaxShards = 16
+# The linker's ThinLTO cache (zelium_windows/thinlto.py) is in <slot>.thinlto, signed by
+# build-steps.yml's thinlto job. A check that found that it changed the output replaces it with
+# these bytes, which builds take for none; no archive is ever bigger than ThinltoMaxSize
+# (thinlto.py's MAX_ARCHIVE).
+$ThinltoResetMarker = 'zelium-thinlto-reset-1'
+$ThinltoMaxSize = 8GB
+
+function Get-CacheSigner([string] $Workflow = $BuildSigner) {
+  "$env:GITHUB_REPOSITORY/.github/workflows/$Workflow@refs/heads/main"
 }
 
 # GitHub masks the secret's exact value (grpcs://host:port), but a network error names the server
@@ -233,10 +245,127 @@ function Start-ProxyProcess([string[]] $Arguments) {
   $process
 }
 
-# Fetches and verifies the slot's manifest, starts the proxy and waits until it serves. Writes the
-# step outputs `address` (for SISO_REAPI_ADDRESS), `mode` (read or write, as granted here) and
-# `base`: what the proxy started from, which decides whether its manifest may replace the server's
-# (see Stop-ReapiProxy):
+# With $WarmKey (<Helium version>-<12 hex digits of its helium-chromium commit>, the Helium this
+# build is of): the manifests that a warm-up for that Helium (warm-helium-cache.yml) left in the
+# slots under this one, <slot>.helium-<key>.shard-1 to -16, each that warm-helium-shard.yml on main
+# signed, as -load-ac-slot arguments. A missing or unverified one only means fewer hits; once the
+# server or GitHub cannot be asked, it stops looking. Returns the arguments and a note for the
+# summary.
+function Get-WarmManifests([string] $Slot, [string] $WarmKey, [string[]] $Upstream) {
+  $result = [pscustomobject]@{ Args = @(); Note = '' }
+  if (-not $WarmKey) { return $result }
+  if ($WarmKey -notmatch '^[0-9]{1,4}(\.[0-9]{1,4}){3}-[0-9a-f]{12}$') {
+    Write-Host "::warning::The warm-up key '$WarmKey' is not <Helium version>-<12 hex digits>; no warm-up manifests"
+    return $result
+  }
+  $signer = Get-CacheSigner $WarmSigner
+  New-Item -ItemType Directory -Force $CacheDir | Out-Null
+  $count = 0
+  for ($i = 1; $i -le $WarmMaxShards; $i++) {
+    $warmSlot = "$Slot.helium-$WarmKey.shard-$i"
+    if ($warmSlot.Length -gt 64) {
+      Write-Host "::warning::The warm-up slot $warmSlot is longer than 64 characters; not looked for"
+      break
+    }
+    $file = Join-Path $CacheDir "warm-$i.zst"
+    Remove-Item -Force -ErrorAction SilentlyContinue $file
+    try {
+      Invoke-WithRetry "Downloading the warm-up manifest of shard $i" -Attempts 2 {
+        & $CacheProxy pull-manifest -slot $warmSlot -out $file -allow-missing @Upstream
+      }
+    } catch {
+      Write-Host "::warning::$_; not looking for more warm-up manifests"
+      Remove-Item -Force -ErrorAction SilentlyContinue $file
+      break
+    }
+    if (-not (Test-Path $file)) { continue }
+    $verdict = Get-ManifestVerdict $file $signer
+    if ($verdict -eq 'verified') {
+      & $CacheProxy inspect -in $file -expected-slot $warmSlot 2>&1 | ForEach-Object { "$_" } | Write-Host
+      if ($LASTEXITCODE -eq 0) {
+        $result.Args += @('-load-ac-slot', "$warmSlot=$file")
+        $count++
+        continue
+      }
+      Write-Host "::warning::The warm-up manifest of $warmSlot is main's, but reapi-trust-proxy cannot load it"
+    } elseif ($verdict -eq 'rejected') {
+      Write-Host "::warning::The warm-up manifest of $warmSlot is not signed by $signer; not loaded"
+    } else {
+      Write-Host "::warning::The warm-up manifest of $warmSlot could not be checked; not loading any more"
+      Remove-Item -Force -ErrorAction SilentlyContinue $file
+      break
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $file
+  }
+  $result.Note = if ($count) { "$count verified (signed by $signer) for Helium $WarmKey" } else { "none for Helium $WarmKey" }
+  $result
+}
+
+# The linker's ThinLTO cache that main's last build published for $Slot (README.md, "ThinLTO
+# cache"), in <slot>.thinlto, verified as build-steps.yml's on main, moved to $Out for build.py to
+# unpack. Whatever goes wrong, the build links without it. Returns its status (missing, reset,
+# unreachable, verified, unverified or unchecked), the SHA-256 of what it verified (build.py
+# unpacks nothing else) and a note for the summary.
+function Get-ThinltoArchive([string] $Slot, [string] $Out, [string[]] $Upstream) {
+  $tslot = "$Slot.thinlto"
+  $file = Join-Path $CacheDir 'thinlto.tar.zst'
+  $result = [pscustomobject]@{ Status = ''; Note = ''; Sha256 = '' }
+  New-Item -ItemType Directory -Force $CacheDir | Out-Null
+  Remove-Item -Force -ErrorAction SilentlyContinue $Out, $file
+  try {
+    Invoke-WithRetry 'Downloading the ThinLTO cache' -Attempts 2 {
+      & $CacheProxy pull-file -slot $tslot -out $file -allow-missing -max-size $ThinltoMaxSize -timeout 20m @Upstream
+    }
+  } catch {
+    Remove-Item -Force -ErrorAction SilentlyContinue $file
+    Write-Host "::warning::$_; linking without the ThinLTO cache"
+    $result.Status = 'unreachable'
+    $result.Note = 'not fetched: the cache server did not send it'
+    return $result
+  }
+  if (-not (Test-Path -LiteralPath $file)) {
+    $result.Status = 'missing'
+    $result.Note = "none in ``$tslot`` yet: a cold link"
+    return $result
+  }
+  $head = [byte[]]::new($ThinltoResetMarker.Length)
+  $stream = [IO.File]::OpenRead($file)
+  try { $read = $stream.Read($head, 0, $head.Length) } finally { $stream.Dispose() }
+  if ($read -eq $head.Length -and [Text.Encoding]::ASCII.GetString($head) -eq $ThinltoResetMarker -and
+      (Get-Item -LiteralPath $file).Length -eq $head.Length) {
+    Remove-Item -Force $file
+    $result.Status = 'reset'
+    $result.Note = 'reset by a ThinLTO cache check that found differences: a cold link'
+    return $result
+  }
+  $signer = Get-CacheSigner $BuildSigner
+  $verdict = Get-ManifestVerdict $file $signer
+  if ($verdict -eq 'verified') {
+    New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
+    $size = (Get-Item -LiteralPath $file).Length
+    $result.Sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+    Move-Item -Force -LiteralPath $file -Destination $Out
+    $result.Status = 'verified'
+    $result.Note = "verified (signed by $signer): $([math]::Round($size / 1MB)) MiB from ``$tslot``"
+  } elseif ($verdict -eq 'rejected') {
+    Write-Host "::warning::The ThinLTO cache of $tslot is not signed by $signer; linking without it"
+    $result.Status = 'unverified'
+    $result.Note = "**unverified**: not signed by $signer; not loaded"
+  } else {
+    Write-Host "::warning::The ThinLTO cache of $tslot could not be checked; linking without it"
+    $result.Status = 'unchecked'
+    $result.Note = '**unchecked**: gh attestation verify could not reach GitHub or Sigstore; not loaded'
+  }
+  Remove-Item -Force -ErrorAction SilentlyContinue $file
+  $result
+}
+
+# Fetches and verifies the slot's manifest, starts the proxy and waits until it serves. $Signer is
+# the workflow that signs this slot's manifests (see Get-CacheSigner); $WarmKey, see
+# Get-WarmManifests; with $ThinltoOut, the slot's ThinLTO cache goes there (Get-ThinltoArchive).
+# Writes the step outputs `address` (for SISO_REAPI_ADDRESS), `mode` (read or write, as granted
+# here), `thinlto` (Get-ThinltoArchive's status) and `base`: what the proxy started from, which
+# decides whether its manifest may replace the server's (see Stop-ReapiProxy):
 #   missing      the server has no manifest for the slot yet
 #   loaded       the server's manifest, verified as main's and loaded
 #   unverified   the server's manifest is not main's (no attestation, or one that does not hold
@@ -245,7 +374,8 @@ function Start-ProxyProcess([string[]] $Arguments) {
 #                manifest is not loaded
 #   unloadable   verified, but the proxy cannot load it (reapi-trust-proxy inspect fails)
 #   unreachable  the server's manifest could not be fetched
-function Start-ReapiProxy([string] $Mode, [string] $Slot) {
+function Start-ReapiProxy([string] $Mode, [string] $Slot, [string] $Signer = $BuildSigner, [string] $WarmKey = '',
+  [string] $ThinltoOut = '') {
   Register-CacheEndpointMasks
   if ($Mode -notin @('read', 'write')) { throw "unknown cache mode '$Mode'" }
   if (-not (Test-Path $CacheProxy)) { throw "reapi-trust-proxy is missing: $CacheProxy" }
@@ -266,6 +396,7 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot) {
 
   New-Item -ItemType Directory -Force $CachePki | Out-Null
   Remove-Item -Force -ErrorAction SilentlyContinue $CacheControl, $CacheSummary, $CacheLog, $CacheLoaded, $CacheSaved
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir 'warm-*.zst')
   $pki = [ordered]@{
     'ca.crt'     = $env:ZELIUM_CACHE_CA_CERT
     'client.crt' = $env:ZELIUM_CACHE_CLIENT_CERT
@@ -296,7 +427,7 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot) {
   $load = @()
   $manifestNote = if ($base -eq 'missing') { 'none on the server yet: a cold cache' } else { 'unreachable' }
   if (Test-Path $CacheLoaded) {
-    $signer = Get-CacheSigner
+    $signer = Get-CacheSigner $Signer
     $verdict = Get-ManifestVerdict $CacheLoaded $signer
     if ($verdict -eq 'verified') {
       # Signed by main, but a proxy of another manifest format, say, cannot load it.
@@ -336,10 +467,42 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot) {
     if ($base -ne 'loaded') { Remove-Item -Force -ErrorAction SilentlyContinue $CacheLoaded }
   }
 
+  # Only when the slot's own manifest is known (see Stop-ReapiProxy): a stage whose manifest may
+  # not replace the server's has nothing to gain from more hits it cannot publish either way.
+  # Neither may fail the stage: without them it builds with fewer hits, or links cold.
+  $warm = [pscustomobject]@{ Args = @(); Note = '' }
+  if ($base -notin @('unreachable')) {
+    try {
+      $warm = Get-WarmManifests $Slot $WarmKey $upstream
+    } catch {
+      Write-Host "::warning::Could not load the warm-up manifests: $_"
+      Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir 'warm-*.zst')
+      $warm = [pscustomobject]@{ Args = @(); Note = 'not loaded: an error (see the log)' }
+    }
+  }
+  $thinlto = [pscustomobject]@{ Status = ''; Note = ''; Sha256 = '' }
+  if ($ThinltoOut) {
+    try {
+      $thinlto = Get-ThinltoArchive $Slot $ThinltoOut $upstream
+    } catch {
+      Write-Host "::warning::Could not fetch the ThinLTO cache: $_; linking without it"
+      Remove-Item -Force -ErrorAction SilentlyContinue $ThinltoOut
+      $thinlto = [pscustomobject]@{ Status = 'failed'; Note = 'not loaded: an error (see the log)'; Sha256 = '' }
+    }
+  }
+
   $serve = @('serve', '-listen', $CacheListen, '-expected-slot', $Slot,
     '-summary-out', $CacheSummary, '-control-file', $CacheControl) + $upstream
   if ($Mode -eq 'write') { $serve += @('-allow-write', '-save-ac', $CacheSaved) }
-  $process = Start-ProxyProcess ($serve + $load)
+  $process = Start-ProxyProcess ($serve + $load + $warm.Args)
+  if (-not $process -and $warm.Args) {
+    # A proxy without -load-ac-slot, or a warm-up manifest it cannot hold: without them, then.
+    Write-Host '::warning::reapi-trust-proxy did not start with the warm-up manifests; starting it without them'
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir 'warm-*.zst')
+    $warm.Note = 'not loaded: reapi-trust-proxy did not start with them'
+    $warm.Args = @()
+    $process = Start-ProxyProcess ($serve + $load)
+  }
   if (-not $process -and $load) {
     # Out of memory while loading, say. The proxy starts without it, as a cold cache.
     Remove-Item -Force -ErrorAction SilentlyContinue $CacheLoaded
@@ -365,6 +528,16 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot) {
   Save-ProxyProcess $process
 
   Write-Host "reapi-trust-proxy $($process.Id) serves $Slot on $CacheListen ($Mode); manifest: $manifestNote"
+  if ($warm.Note) {
+    Write-Host "Warm-up manifests: $($warm.Note)"
+    Add-CacheSummary "Remote cache warm-up manifests: $($warm.Note)`n"
+  }
+  if ($thinlto.Note) {
+    Write-Host "ThinLTO cache: $($thinlto.Note)"
+    Add-CacheSummary "ThinLTO cache: $($thinlto.Note)`n"
+  }
+  "thinlto=$($thinlto.Status)" >> $env:GITHUB_OUTPUT
+  "thinlto-sha256=$($thinlto.Sha256)" >> $env:GITHUB_OUTPUT
   "address=$CacheListen" >> $env:GITHUB_OUTPUT
   "mode=$Mode" >> $env:GITHUB_OUTPUT
   "base=$base" >> $env:GITHUB_OUTPUT

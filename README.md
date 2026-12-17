@@ -65,6 +65,8 @@ that only a Windows build needs. Each goes once Helium moves to a Chromium that 
 | `main.yml` (run by hand) | checks the sources on Linux, builds each architecture in stages, packages, publishes |
 | `build-steps.yml` | the stage chain, written by `tools/gen_build_steps.py` |
 | `lint.yml` | the workflows (actionlint), the scripts, and the patches against zelium `main` |
+| `warm-helium-cache.yml` (run by hand) | fills the remote cache for a new Helium release before zelium moves to it: [Cache warm-up](#cache-warm-up) |
+| `warm-helium-shard.yml` | one shard of it |
 | `bump.yml` (daily) | opens a pull request when zelium moves to a Helium that helium-windows has |
 
 `main.yml` first runs, on a Linux runner and in a few minutes, everything that can fail before
@@ -80,7 +82,8 @@ Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runne
 `profile` (`official`, or `fast` to only check that it builds: no LTO, no PGO, no symbols),
 `do-release` and `release-to` (a pre-release here, tagged `<helium version>-<zelium commit>`, or the
 Windows files of zelium's `dev` pre-release), `use-cache` (on by default: the remote cache below,
-when its secrets are set and the zelium commit is on zelium's `main`).
+when its secrets are set and the zelium commit is on zelium's `main`), `thinlto-check` (`auto`,
+`always` or `never`: [ThinLTO cache](#thinlto-cache)).
 
 ### Remote cache
 
@@ -121,6 +124,77 @@ took 48 minutes to get back to where stage 1 stopped, and each later stage would
 Packing, moving and unpacking a third of a build's tree took 14 minutes, and spares the next stage
 preparing the sources. The next stage checks that the files kept their mtimes to 100 ns, which siso
 builds on, before it builds.
+
+### Cache warm-up
+
+A new Helium is a new Chromium, and the first build of zelium on it misses the cache almost
+everywhere: days of stages. `warm-helium-cache.yml` compiles that Helium before zelium moves to
+it, in parallel jobs, so that the build finds most of its compiles in the cache.
+
+```sh
+gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-windows --ref main \
+    -f helium-tag=0.23.3.1 -f shards=12
+```
+
+- `check` takes a published imputnet/helium-windows release only, resolves its tag to a commit
+  and that commit's helium-chromium, and zelium's `main`. It runs on `main` only.
+- Each shard (`warm-helium-shard.yml`, `windows-2025`) prepares the tree as a build does
+  (`build.py --warm N/M`), but with helium-windows at the release, and with zelium's and this
+  repository's patches applied file by file at `--fuzz=0` (`zelium_windows/warm.py`): a file of
+  which one section does not apply stays as Helium has it, because zelium's port to the new Helium
+  will most likely leave it that way. Every compile whose inputs come out the same as in that
+  port's build is a hit for it. A compile that fails (a file whose patch went in, but not that of
+  a header it needs) is reported and skipped.
+- The shard then compiles its share of the compiles of `chrome`, `setup` and `mini_installer`:
+  each compile's output path, hashed, picks its shard, so the shares are disjoint, stable from one
+  Helium to the next and within a few per cent of each other. A shard that runs out of time stops
+  siso cleanly and publishes what it compiled.
+- Its `publish` job (Linux, no build code, `main` only) checks the manifest, signs it and uploads
+  it to its own slot, `win-x64-official.helium-<version>-<helium-chromium>.shard-<n>`. The signer
+  is `warm-helium-shard.yml` on `main`, not `build-steps.yml`: the shards' manifests can never
+  stand in for a build's, nor a build's for a shard's.
+- `main.yml` derives the same `<version>-<helium-chromium>` from the helium-windows it pins, and
+  every stage loads the shards' manifests next to its slot's (`reapi-trust-proxy serve
+  -load-ac-slot`), each only after `gh attestation verify` against `warm-helium-shard.yml`. A
+  build of another Helium never looks at them.
+
+A shard needs about 20 minutes to prepare the tree. The organization runs at most 20 jobs at once,
+for all its repositories; shards beyond the free slots wait.
+
+### ThinLTO cache
+
+The ThinLTO link of `chrome.dll` generates native code for each of its modules, which takes most
+of the link. `lld-link` keeps that code in `out\Default\thinlto-cache` (Chromium's
+`/lldltocache`), one entry per module, keyed by the module's bitcode, its imports and exports and
+the code generation options, and reads it from there when the key comes up again. A rebuild of the
+same Helium with a few zelium changes finds most modules unchanged. The official x64 build carries
+that cache from one build to the next (`zelium_windows/thinlto.py`):
+
+- The first stage fetches `win-x64-official.thinlto` from the cache server, verifies it with
+  `gh attestation verify` against `build-steps.yml` on `main`, and `build.py` unpacks it once GN has
+  configured the tree, unless the archive's salt (clang's revision, the link rules, and the
+  `ldflags` and `libs` of `chrome.dll`, `chrome.exe`, `setup.exe` and `mini_installer.exe`, which
+  LLVM's key does not cover in full) is not the tree's. The tree carries it to the stages after.
+- Before each stage builds, `build.py` sets every entry's times two days back; `lld-link` sets an
+  entry's access time when it reads it, and a new entry has a new modification time. Each stage
+  that does not finish notes the entries it used in the tree; the stage that finishes packs all the
+  build used.
+- `build-steps.yml`'s `thinlto` job (Linux, no build code, `main` only) checks the archive's digest
+  and format, signs it and publishes it, but only if the slot still holds the archive this build
+  started from: a build that restored an archive which a newer build replaced, or a check reset,
+  puts nothing back.
+
+Chromium warns that the cache can make builds non-deterministic (`build/config/compiler/BUILD.gn`,
+crbug.com/1486045), so it is checked. `main.yml`'s `Plan the ThinLTO cache check` asks for a check
+until three checks in a row have passed, and again once the newest is a week old (`thinlto-check`:
+`auto`, `always` or `never`). A build that linked with a restored cache then leaves packaging to the
+package job, which sets the cache and `chrome.dll` aside, links `chrome.dll` again with an empty
+cache (and rebuilds the mini installer from it), and compares the binary and every entry the cold
+link wrote with the one of the same key. The packages come from that second link, so a release is
+what a build without the cache gives either way. When anything differs, the `thinlto` job replaces
+the slot with a reset marker, and the next builds link cold until one publishes a new cache; the
+steps `ThinLTO cache check passed` and `ThinLTO cache check found differences` are what the plan
+counts.
 
 ### Secrets and variables
 

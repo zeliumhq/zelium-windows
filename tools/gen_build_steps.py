@@ -19,6 +19,11 @@ the build's code, and must not be able to sign a manifest that main's later buil
 does cache-N sign what a stage on any runner but one of GitHub's own (HOSTED_RUNNERS) saved: a
 self-hosted runner can upload any manifest it likes.
 
+The linker's ThinLTO cache (README.md, "ThinLTO cache") goes the same way: the stage that finishes
+an official x64 build packs the entries the build used, and the thinlto job, at the end, checks,
+signs and publishes them; or, when the package job's check of the cache found that it changed the
+output, resets the slot.
+
     tools/gen_build_steps.py [--stages N] [--check]
 
 --check exits with 1 when the file is not what this script writes (lint.yml runs it).
@@ -85,6 +90,20 @@ on:
         required: false
         default: ''
         type: string
+      warm-key:
+        description: >-
+          <Helium version>-<12 hex digits of its helium-chromium commit>, for the manifests of a
+          cache warm-up of this Helium (warm-helium-cache.yml)
+        required: false
+        default: ''
+        type: string
+      thinlto-check:
+        description: >-
+          'true' to check the linker's ThinLTO cache when the build links with a restored one
+          (main.yml's plan; README.md, "ThinLTO cache")
+        required: false
+        default: 'false'
+        type: string
 
 permissions:
   contents: read
@@ -113,6 +132,8 @@ STAGE_CACHE = '''\
           cache-ca-cert: ${{{{ secrets.ZELIUM_CACHE_CA_CERT }}}}
           cache-client-cert: ${{{{ secrets.ZELIUM_CACHE_CLIENT_CERT }}}}
           cache-client-key: ${{{{ secrets.ZELIUM_CACHE_CLIENT_KEY }}}}
+          cache-warm-key: ${{{{ inputs.warm-key }}}}
+          thinlto-check: ${{{{ inputs.thinlto-check }}}}
 '''
 
 PACKAGE = '''\
@@ -157,6 +178,10 @@ def stage_job(number):
         '      packaged: ${{ steps.package.outputs.packaged }}',
         '      tree-saved: ${{ steps.stage.outputs.tree-saved }}',
         '      manifest: ${{ steps.stage.outputs.manifest }}',
+        '      thinlto: ${{ steps.stage.outputs.thinlto }}',
+        '      thinlto-sha256: ${{ steps.stage.outputs.thinlto-sha256 }}',
+        '      thinlto-base: ${{ steps.stage.outputs.thinlto-base }}',
+        '      thinlto-check: ${{ steps.stage.outputs.thinlto-check }}',
         '    steps:',
     ]
     restore = ('false' if first else
@@ -264,6 +289,197 @@ def cache_job(number):
 '''
 
 
+# The bash that writes the cache's mTLS files from the secrets to $pki (removed when the step
+# exits) and masks the server's address, which GitHub masks only as the secret's exact value
+# (grpcs://host:port), where a network error names it as host:port or host.
+CACHE_PKI = '''\
+          hostport=${ZELIUM_CACHE_ENDPOINT#*://}
+          hostport=${hostport%%/*}
+          hostport=${hostport##*@}
+          case "$hostport" in
+            \\[*) host=${hostport#\\[} host=${host%%]*} ;;
+            *) host=${hostport%:*} ;;
+          esac
+          for value in "$hostport" "$host"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          pki="$RUNNER_TEMP/zelium-cache-pki"
+          trap 'rm -rf "$pki"' EXIT
+          (
+            umask 077
+            mkdir -p "$pki"
+            printf '%s\\n' "$ZELIUM_CACHE_CA_CERT" > "$pki/ca.crt"
+            printf '%s\\n' "$ZELIUM_CACHE_CLIENT_CERT" > "$pki/client.crt"
+            printf '%s\\n' "$ZELIUM_CACHE_CLIENT_KEY" > "$pki/client.key"
+          )
+          upstream=(-upstream "$ZELIUM_CACHE_ENDPOINT" -upstream-ca "$pki/ca.crt"
+            -upstream-cert "$pki/client.crt" -upstream-key "$pki/client.key")
+'''
+
+CACHE_SECRETS = '''\
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+'''
+
+
+def thinlto_job(stages):
+    """Checks, signs and publishes the ThinLTO cache the finishing stage packed, or resets the slot
+    when the package job's check found that the cache changed the output"""
+    hosted = json.dumps(list(HOSTED_RUNNERS), separators=(',', ':'))
+    needs = ', '.join(f'stage-{n}' for n in range(1, stages + 1))
+    text = f'''\
+  # Runs none of the build's code, like cache-N, and signs as build-steps.yml on refs/heads/main,
+  # which the stage action verifies before the first stage of a later build unpacks the archive.
+  # The stage that finished the build packed it (one stage alone has these outputs). Main.yml's
+  # plan reads the names of the steps that report a check's verdict.
+  thinlto:
+    name: Publish the ThinLTO cache
+    needs: [{needs}, package]
+    if: >-
+      !cancelled() && inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('{hosted}'), fromJSON(inputs.runs-on)) &&
+      (contains(needs.*.outputs.thinlto, 'true') || needs.package.outputs.thinlto-verdict == 'differ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
+      attestations: write
+    env:
+      SLOT: win-${{{{ inputs.arch }}}}-${{{{ inputs.profile }}}}.thinlto
+      ARCHIVE_SHA256: ${{{{ join(needs.*.outputs.thinlto-sha256, '') }}}}
+      BASE: ${{{{ join(needs.*.outputs.thinlto-base, '') }}}}
+      CHECKED: ${{{{ join(needs.*.outputs.thinlto-check, '') }}}}
+      VERDICT: ${{{{ needs.package.outputs.thinlto-verdict }}}}
+    steps:
+      # publish: the archive, which no check found wanting (or none was asked for). reset: the
+      # check found that the cache changed the output. none: a check was asked for and did not
+      # finish, or the package job failed before it could tell.
+      - name: Decide what to publish
+        id: decide
+        run: |
+          if [ "$VERDICT" = differ ]; then
+            action=reset why='the check found that it changed the output'
+          elif ! [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || ! [[ "$BASE" =~ ^(cold|[0-9a-f]{{64}})$ ]]; then
+            echo "::error::The stages' ThinLTO cache outputs are not one archive's: '$ARCHIVE_SHA256' '$BASE'"
+            exit 1
+          elif [ "$CHECKED" != true ]; then
+            action=publish why='not checked in this build'
+          elif [ "$VERDICT" = identical ]; then
+            action=publish why='the check found the same bytes with and without it'
+          else
+            action=none why="the check did not finish (${{VERDICT:-no verdict}})"
+          fi
+          echo "action=$action" >> "$GITHUB_OUTPUT"
+          echo "ThinLTO cache: $action ($why)"
+          echo "ThinLTO cache of this build: **$action** ($why)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: ThinLTO cache check passed
+        if: env.VERDICT == 'identical'
+        run: echo "The link with the restored cache gave the same bytes as one without it"
+
+      - name: ThinLTO cache check found differences
+        if: env.VERDICT == 'differ'
+        run: echo "::warning::The link with the restored ThinLTO cache gave other bytes than one without it; resetting $SLOT"
+
+      - uses: actions/checkout@v4
+        if: steps.decide.outputs.action == 'publish'
+        with:
+          persist-credentials: false
+          sparse-checkout: zelium_windows/thinlto.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        if: steps.decide.outputs.action != 'none'
+        with:
+          name: reapi-trust-proxy
+          path: proxy
+      - uses: actions/download-artifact@v4
+        if: steps.decide.outputs.action == 'publish'
+        with:
+          name: zelium-thinlto-${{{{ inputs.arch }}}}
+          path: archive
+
+      # Before the attestation: the proxy is main.yml's cache job's, the archive the one the
+      # stage packed, in the format and of the slot thinlto.py packs.
+      - name: Check the archive
+        if: steps.decide.outputs.action != 'none'
+        env:
+          PROXY_SHA256: ${{{{ inputs.proxy-sha256-linux }}}}
+          ACTION: ${{{{ steps.decide.outputs.action }}}}
+          ARCH: ${{{{ inputs.arch }}}}
+        run: |
+          if [ -z "$PROXY_SHA256" ]; then
+            echo "::error::Missing proxy-sha256-linux"
+            exit 1
+          fi
+          printf '%s  %s\\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
+          chmod +x proxy/reapi-trust-proxy
+          if [ "$ACTION" = publish ]; then
+            mv "archive/thinlto-$ARCH.tar.zst" thinlto.tar.zst
+            printf '%s  %s\\n' "$ARCHIVE_SHA256" thinlto.tar.zst | sha256sum -c -
+            python3 zelium_windows/thinlto.py check thinlto.tar.zst "$SLOT"
+          fi
+
+      - uses: actions/attest-build-provenance@v4
+        if: steps.decide.outputs.action == 'publish'
+        with:
+          subject-path: thinlto.tar.zst
+
+      # After the attestation. The archive replaces the slot's only if the slot still holds the
+      # one this build restored (BASE; anything at all after a cold link): a build that restored
+      # an archive which a check then reset, or a newer build replaced, must not put back what it
+      # read from it. stat-file reads the server's pointer only; the server is untrusted, so this
+      # keeps honest builds apart and proves nothing.
+      - name: Publish the ThinLTO cache
+        if: steps.decide.outputs.action != 'none'
+        env:
+          ACTION: ${{{{ steps.decide.outputs.action }}}}
+''' + CACHE_SECRETS + '''\
+        run: |
+''' + CACHE_PKI + '''\
+          if [ "$ACTION" = reset ]; then
+            printf '%s' zelium-thinlto-reset-1 > thinlto.reset
+            for attempt in 1 2 3 4; do
+              proxy/reapi-trust-proxy push-file -slot "$SLOT" -in thinlto.reset -timeout 5m "${upstream[@]}" && break
+              if [ "$attempt" -eq 4 ]; then
+                echo "::error::Could not reset $SLOT: the next builds may link with the cache that changed the output"
+                exit 1
+              fi
+              sleep $((15 * attempt))
+            done
+            echo "$SLOT reset: the next builds link without a ThinLTO cache until one publishes a new one" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$BASE" != cold ]; then
+            current=
+            for attempt in 1 2 3; do
+              current=$(proxy/reapi-trust-proxy stat-file -slot "$SLOT" -allow-missing -timeout 2m "${upstream[@]}") && break
+              current=
+              [ "$attempt" -lt 3 ] || break
+              sleep $((15 * attempt))
+            done
+            current=$(printf '%s\\n' "$current" | sed -n 's/^present .* sha256=\\([0-9a-f]\\{64\\}\\)$/\\1/p' | tail -n 1)
+            if [ "$current" != "$BASE" ]; then
+              echo "::warning::$SLOT no longer holds the archive this build restored (${BASE:0:12}; now ${current:-something else or unreadable}); not publishing"
+              echo "Not published: \\`$SLOT\\` no longer holds the archive this build restored." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          for attempt in 1 2 3; do
+            proxy/reapi-trust-proxy push-file -slot "$SLOT" -in thinlto.tar.zst -timeout 30m "${upstream[@]}" && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::warning::Could not publish the ThinLTO cache; the next build starts from the one before"
+              exit 0
+            fi
+            sleep $((15 * attempt))
+          done
+          echo "Published the ThinLTO cache to \\`$SLOT\\`." >> "$GITHUB_STEP_SUMMARY"
+'''
+    return text
+
+
 def tail_jobs(stages):
     needs = ', '.join(f'stage-{n}' for n in range(1, stages + 1))
     text = f'''\
@@ -276,6 +492,8 @@ def tail_jobs(stages):
       contains(needs.*.outputs.finished, 'true') && !contains(needs.*.outputs.packaged, 'true')
     runs-on: ${{{{ fromJSON(inputs.runs-on) }}}}
     timeout-minutes: ${{{{ inputs.job-minutes }}}}
+    outputs:
+      thinlto-verdict: ${{{{ steps.stage.outputs.thinlto-verdict }}}}
     steps:
 '''
     text += CHECKOUT
@@ -352,7 +570,7 @@ def generate(stages):
     for number in range(1, stages + 1):
         jobs.append(stage_job(number))
         jobs.append(cache_job(number))
-    return HEADER + '\n'.join(jobs) + '\n' + tail_jobs(stages)
+    return HEADER + '\n'.join(jobs) + '\n' + tail_jobs(stages) + '\n' + thinlto_job(stages)
 
 
 def current_stages():
