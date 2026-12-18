@@ -15,6 +15,9 @@
 ;   SETUP_EXE       - Path to setup.exe
 ;   ARCHIVE_7Z      - Path to the compressed installer archive (helium.packed.7z)
 ;   ICON_FILE       - Path to the .ico file
+;   WIZARD_DIR      - Optional: the directory of zelium's side panel for the welcome and finish
+;                     pages, zelium_wizard_<scale>.bmp (zelium's branding/gen.py); without it they
+;                     show NSIS's own
 ;   OUTPUT_FILE     - Output installer .exe path
 ;   LICENSE_FILE    - Path to LICENSE file
 
@@ -49,6 +52,10 @@ Var SystemInstallExists
 
 ; --- MUI2 Configuration ---
 !define MUI_ICON "${ICON_FILE}"
+!ifdef WIZARD_DIR
+  !define MUI_WELCOMEFINISHPAGE_BITMAP "${WIZARD_DIR}\zelium_wizard_100.bmp"
+  !define MUI_CUSTOMFUNCTION_GUIINIT ZeliumGUIInit
+!endif
 !define MUI_ABORTWARNING
 !define MUI_ABORTWARNING_TEXT "Are you sure you want to cancel ${PRODUCT_NAME} installation?"
 
@@ -143,6 +150,40 @@ FunctionEnd
 ; =============================================================================
 ; Initialization
 ; =============================================================================
+
+!ifdef WIZARD_DIR
+; The welcome and finish pages stretch their side panel to the panel's size, which follows the
+; dialog font and so changes shape as well as size with the screen's scale. This puts the picture
+; zelium drew for the scale nearest the screen's where the pages load it from, over the 100% one
+; MUI has put there.
+Function ZeliumGUIInit
+  Push $0
+  Push $1
+  ; The screen's DPI, which this DPI-aware installer is drawn at; 96 is 100%.
+  System::Call 'user32::GetDC(p 0) p .r1'
+  System::Call 'gdi32::GetDeviceCaps(p r1, i 88) i .r0' ; LOGPIXELSX
+  System::Call 'user32::ReleaseDC(p 0, p r1)'
+  SetCompress auto
+  ${If} $0 >= 264
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_300.bmp"
+  ${ElseIf} $0 >= 228
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_250.bmp"
+  ${ElseIf} $0 >= 204
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_225.bmp"
+  ${ElseIf} $0 >= 180
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_200.bmp"
+  ${ElseIf} $0 >= 156
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_175.bmp"
+  ${ElseIf} $0 >= 132
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_150.bmp"
+  ${ElseIf} $0 >= 108
+    File "/oname=$PLUGINSDIR\modern-wizard.bmp" "${WIZARD_DIR}\zelium_wizard_125.bmp"
+  ${EndIf}
+  SetCompress off
+  Pop $1
+  Pop $0
+FunctionEnd
+!endif
 
 Function .onInit
   ; Default to user install; parse command-line flags

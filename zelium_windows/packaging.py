@@ -40,6 +40,11 @@ PRODUCT = 'Zelium'
 PROJECT_URL = 'https://github.com/zeliumhq/zelium'
 _NSIS_SCRIPT = ROOT_DIR / 'installer' / 'zelium.nsi'
 _ICON = SOURCE_TREE / 'chrome' / 'app' / 'theme' / 'chromium' / 'win' / 'chromium.ico'
+# The side panel of the installer's welcome and finish pages, zelium_wizard_<scale>.bmp for the
+# scales installer/zelium.nsi picks from, which zelium's apply_branding.py puts beside the icon; a
+# zelium from before them has none, and the pages keep NSIS's picture.
+_WIZARD_DIR = _ICON.parent
+_WIZARD_SCALES = (100, 125, 150, 175, 200, 225, 250, 300)
 _INSTALL_MODES = SOURCE_TREE / 'chrome' / 'install_static' / 'chromium_install_modes.h'
 _AZURE_ENV = ('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT',
               'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_CERTIFICATE_NAME')
@@ -82,6 +87,9 @@ def _seven_zip():
 
 
 def _build_nsis(version, display_version, arch, inputs, output):
+    wizard = []
+    if all((_WIZARD_DIR / f'zelium_wizard_{scale}.bmp').is_file() for scale in _WIZARD_SCALES):
+        wizard = [f'-DWIZARD_DIR={_WIZARD_DIR}']
     subprocess.run([
         str(SOURCE_TREE / 'third_party' / 'nsis' / 'makensis.exe'),
         '-NOCD',
@@ -94,6 +102,7 @@ def _build_nsis(version, display_version, arch, inputs, output):
         f'-DICON_FILE={_ICON}',
         f'-DOUTPUT_FILE={output}',
         f'-DLICENSE_FILE={ROOT_DIR / "LICENSE"}',
+        *wizard,
         str(_NSIS_SCRIPT),
     ],
                    check=True)
