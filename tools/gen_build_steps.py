@@ -97,6 +97,10 @@ on:
         required: false
         default: ''
         type: string
+      cold-link:
+        description: Skip restoring the link cache for releases and reproducibility builds
+        required: true
+        type: boolean
       thinlto-check:
         description: >-
           'true' to check the linker's ThinLTO cache when the build links with a restored one
@@ -114,6 +118,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}
+  HELIUM_KEY: ${{ inputs.warm-key }}
 
 jobs:
 '''
@@ -149,16 +157,16 @@ PACKAGE = '''\
         id: package{condition}
         with:
           arch: ${{{{ inputs.arch }}}}
-          azure-tenant-id: ${{{{ secrets.AZURE_TENANT_ID }}}}
-          azure-client-id: ${{{{ secrets.AZURE_CLIENT_ID }}}}
-          azure-client-secret: ${{{{ secrets.AZURE_CLIENT_SECRET }}}}
-          azure-signing-endpoint: ${{{{ secrets.AZURE_SIGNING_ENDPOINT }}}}
-          azure-signing-account: ${{{{ secrets.AZURE_SIGNING_ACCOUNT }}}}
-          azure-signing-certificate-name: ${{{{ secrets.AZURE_SIGNING_CERTIFICATE_NAME }}}}
-          windows-pfx-base64: ${{{{ secrets.WINDOWS_PFX_BASE64 }}}}
-          windows-pfx-password: ${{{{ secrets.WINDOWS_PFX_PASSWORD }}}}
-          evs-account-name: ${{{{ vars.EVS_ACCOUNT_NAME }}}}
-          evs-passwd: ${{{{ secrets.EVS_PASSWD }}}}
+          azure-tenant-id: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_TENANT_ID || '' }}}}
+          azure-client-id: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_ID || '' }}}}
+          azure-client-secret: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_SECRET || '' }}}}
+          azure-signing-endpoint: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ENDPOINT || '' }}}}
+          azure-signing-account: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ACCOUNT || '' }}}}
+          azure-signing-certificate-name: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_CERTIFICATE_NAME || '' }}}}
+          windows-pfx-base64: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_BASE64 || '' }}}}
+          windows-pfx-password: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_PASSWORD || '' }}}}
+          evs-account-name: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && vars.EVS_ACCOUNT_NAME || '' }}}}
+          evs-passwd: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}}}
 '''
 
 
@@ -362,9 +370,7 @@ def thinlto_job(stages):
       CHECKED: ${{{{ join(needs.*.outputs.thinlto-check, '') }}}}
       VERDICT: ${{{{ needs.package.outputs.thinlto-verdict }}}}
     steps:
-      # publish: the archive, which no check found wanting (or none was asked for). reset: the
-      # check found that the cache changed the output. none: a check was asked for and did not
-      # finish, or the package job failed before it could tell.
+      # Only fresh links and checked incremental links may replace the last known good cache.
       - name: Decide what to publish
         id: decide
         run: |
@@ -373,9 +379,9 @@ def thinlto_job(stages):
           elif ! [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{{64}}$ ]] || ! [[ "$BASE" =~ ^(cold|[0-9a-f]{{64}})$ ]]; then
             echo "::error::The stages' ThinLTO cache outputs are not one archive's: '$ARCHIVE_SHA256' '$BASE'"
             exit 1
-          elif [ "$CHECKED" != true ]; then
-            action=publish why='not checked in this build'
-          elif [ "$VERDICT" = identical ]; then
+          elif [ "$BASE" = cold ]; then
+            action=publish why='fresh link'
+          elif [ "$CHECKED" = true ] && [ "$VERDICT" = identical ]; then
             action=publish why='the check found the same bytes with and without it'
           else
             action=none why="the check did not finish (${{VERDICT:-no verdict}})"

@@ -1,0 +1,122 @@
+name: Smoke test
+
+# Starts the packages of a build on a GitHub-hosted Windows runner and checks that they work: the
+# portable zip unpacked and the installer installed silently, each headless with its sandbox
+# (tools/smoke_packages.py and tools/smoke.py). main.yml publishes nothing that fails it. By hand,
+# with run-id, it tests the packages of an earlier main.yml run without building again.
+#
+# It runs the build's code with no secret and no write permission.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      run-id:
+        description: "The run whose packages to test; empty for the calling run"
+        required: false
+        type: string
+        default: ""
+      legacy:
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: "The main.yml run whose packages to test (the number in its URL)"
+        required: true
+        type: string
+      arch:
+        description: "Which of its packages"
+        type: choice
+        options: [x64, arm64]
+        default: x64
+      legacy:
+        description: >-
+          A build of a zelium from before 59cbd47 (2026-12-18): chrome.exe says Helium and the
+          installed program Chromium
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  smoke:
+    name: Smoke test (${{ inputs.arch }})
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read  # the artifacts and commit of another run (run-id)
+    steps:
+      - name: Find the build's commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          if ! [[ "$RUN_ID" =~ ^[0-9]*$ ]] || ! [[ "$ARCH" =~ ^(x64|arm64)$ ]]; then
+            echo "::error::run-id must be a run's number and arch x64 or arm64"
+            exit 1
+          fi
+          if [ -n "$RUN_ID" ]; then
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq .head_sha)
+          else
+            sha=$GITHUB_SHA
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Testing the $ARCH packages of run ${RUN_ID:-$GITHUB_RUN_ID}, built at $sha" \
+            "(https://github.com/$GITHUB_REPOSITORY/actions/runs/${RUN_ID:-$GITHUB_RUN_ID})"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The Helium and Chromium the build pinned, which the browser has to name.
+      - name: Check out the build's Helium
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.build.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+          path: build-src
+
+      - name: Read the versions
+        id: versions
+        run: |
+          helium=$(python build-src/helium-windows/helium-chromium/utils/helium_version.py --print \
+            --tree build-src/helium-windows/helium-chromium --platform-tree build-src/helium-windows)
+          chromium=$(tr -d '[:space:]' < build-src/helium-windows/helium-chromium/chromium_version.txt)
+          echo "helium=$helium" >> "$GITHUB_OUTPUT"
+          echo "chromium=$chromium" >> "$GITHUB_OUTPUT"
+          echo "Helium $helium, Chromium $chromium"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: zelium-windows-${{ inputs.arch }}
+          path: ${{ runner.temp }}/packages
+          run-id: ${{ inputs.run-id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Smoke test
+        env:
+          ARCH: ${{ inputs.arch }}
+          HELIUM: ${{ steps.versions.outputs.helium }}
+          CHROMIUM: ${{ steps.versions.outputs.chromium }}
+          LEGACY: ${{ inputs.legacy }}
+        run: |
+          ls -la "$RUNNER_TEMP/packages"
+          legacy=()
+          if [ "$LEGACY" = true ]; then
+            legacy=(--legacy)
+          fi
+          python tools/smoke_packages.py "$RUNNER_TEMP/packages" --arch "$ARCH" \
+            --helium-version "$HELIUM" --chromium-version "$CHROMIUM" "${legacy[@]}"

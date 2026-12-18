@@ -121,6 +121,8 @@ class ThinltoTest(unittest.TestCase):
         # Another build date and another Python for the wrapper: the same configuration.
         self.assertEqual(one, thinlto.salt(make_tree(self.tmp / 'b', stamp='1766000000',
                                                      python='3.12.11')))
+        with mock.patch.dict(os.environ, {'HELIUM_KEY': '0.23.4.1-0123456789ab'}):
+            self.assertNotEqual(one, thinlto.salt(self.tmp / 'a/src/out/Default'))
         # Another code generation flag: another salt.
         self.assertNotEqual(one, thinlto.salt(make_tree(self.tmp / 'c', ldflag='/opt:lldlto=3')))
         out = make_tree(self.tmp / 'd')
@@ -277,6 +279,13 @@ class ThinltoTest(unittest.TestCase):
         write_entries(out, [entry(1)])
         (out / 'chrome.dll').write_bytes(b'MZ warm')
         self.assertIn('result=identical', quietly(thinlto.verdict, check, out))
+        # Even with identical DLLs, an empty or incomplete comparison proves nothing.
+        (out / thinlto.CACHE_DIR / entry(1)).unlink()
+        self.assertIn('result=differ', quietly(thinlto.verdict, check, out))
+        write_entries(out, [entry(3)])
+        self.assertIn('result=differ', quietly(thinlto.verdict, check, out))
+        (out / thinlto.CACHE_DIR / entry(3)).unlink()
+        write_entries(out, [entry(1)])
         # Another entry's bytes differ.
         write_entries(out, [entry(2)], b'other')
         self.assertIn('result=differ', quietly(thinlto.verdict, check, out))

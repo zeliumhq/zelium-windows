@@ -62,7 +62,8 @@ that only a Windows build needs. Each goes once Helium moves to a Chromium that 
 
 | Workflow | What it does |
 | --- | --- |
-| `main.yml` (run by hand) | checks the sources on Linux, builds each architecture in stages, packages, publishes |
+| `main.yml` (run by hand) | checks the sources on Linux, builds each architecture in stages, packages, smoke-tests, publishes |
+| `smoke.yml` | starts a build's packages on a fresh GitHub-hosted runner before they are published: [Smoke test](#smoke-test) |
 | `build-steps.yml` | the stage chain, written by `tools/gen_build_steps.py` |
 | `lint.yml` | the workflows (actionlint), the scripts, and the patches against zelium `main` |
 | `warm-helium-cache.yml` (run by hand) | fills the remote cache for a new Helium release before zelium moves to it: [Cache warm-up](#cache-warm-up) |
@@ -85,6 +86,38 @@ Windows files of zelium's `dev` pre-release), `use-cache` (on by default: the re
 when its secrets are set and the zelium commit is on zelium's `main`), `thinlto-check` (`auto`,
 `always` or `never`: [ThinLTO cache](#thinlto-cache)), `repro` (a build from nothing:
 [Reproducible builds](#reproducible-builds)).
+
+### Smoke test
+
+Before anything is published, `smoke.yml` (`tools/smoke_packages.py`, `tools/smoke.py`) tests the
+packages of every build except a `repro` one, on `windows-2025` (`windows-11-arm` for arm64), with
+no secret and no write permission, in about 3 minutes:
+
+1. the portable zip, unpacked: its files and `chrome.exe`'s version resource (Zelium, Helium's
+   version);
+2. the installer, run silently (`/S`) as a user would: the browser it installs under
+   `%LOCALAPPDATA%` and its entry among the installed programs (named Zelium);
+3. each browser started headless with a new profile: the DevTools endpoint answers,
+   `chrome://version` shows Zelium, Helium's version and Chromium's, a page from a local server
+   runs its script, a screenshot is taken, it lives 30 seconds without a crash or a crash dump,
+   and `Browser.close` ends it with status 0.
+
+A failure to start, connect or load the page is tried once more with a new profile; a crash, a
+hang or a wrong version is not. `publish` needs it to pass. To test an earlier run's packages:
+`gh workflow run smoke.yml --ref main -f run-id=<run> -f arch=x64` (with `-f legacy=true` for a
+zelium from before 2026-12-18, whose files still say Helium and Chromium). `tools/smoke.py` is a
+copy of zelium-linux's `.github/scripts/smoke.py`; keep the two in step.
+
+### Tags and main's workflows
+
+GitHub refuses `GITHUB_TOKEN` a new ref (HTTP 403, "Resource not accessible by integration") on a
+commit whose `.github/workflows` differ from main's, unless a branch or another ref that isn't a
+tag points at that commit already. A build takes many hours, and main may change meanwhile, so
+the `anchor` job of a run that publishes here points `refs/zelium-builds/<run id>` at the commit
+in its first minute; `publish` tags the commit (`POST git/refs`), creates the pre-release on that
+tag and deletes the ref. If the ref could not be made and the workflows changed, `publish` fails
+and prints the command that makes the tag with a token that may change workflows; run it and
+re-run the job.
 
 ### Remote cache
 
@@ -203,6 +236,11 @@ what a build without the cache gives either way. When anything differs, the `thi
 the slot with a reset marker, and the next builds link cold until one publishes a new cache; the
 steps `ThinLTO cache check passed` and `ThinLTO cache check found differences` are what the plan
 counts.
+
+For publication the workflow requires a commit on zelium main and a standard GitHub-hosted
+runner on this repository's main. It links without restoring ThinLTO objects, even if a check
+was disabled. Verified compile hits remain available. A development build can restore the link
+cache but may replace it only after a successful comparison or a fresh link.
 
 ### Reproducible builds
 

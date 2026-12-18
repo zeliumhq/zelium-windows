@@ -171,6 +171,7 @@ def salt(out_dir):
     out_dir = Path(out_dir)
     src_dir = out_dir.parent.parent
     digest = hashlib.sha256(b'zelium-thinlto-win-salt-1\0')
+    digest.update(os.environ.get('HELIUM_KEY', '').encode() + b'\0')
     llvm = src_dir / 'third_party' / 'llvm-build' / 'Release+Asserts'
     if regular(llvm / 'cr_build_revision'):
         digest.update(read_regular(llvm / 'cr_build_revision', 4096))
@@ -504,13 +505,14 @@ def restore(archive, slot, out_dir):
                   f'{meta["salt"][:12]}, this tree {current[:12]})')
             output(status='stale', restored=0)
             return
-        cache_dir.mkdir(exist_ok=True)
-        names = sorted(os.listdir(staging))
-        for name in names:
-            os.replace(staging / name, cache_dir / name)
+        # Move the complete directory so a failed restore never looks like a cold link.
+        names = os.listdir(staging)
+        if cache_dir.exists():
+            cache_dir.rmdir()  # only an empty directory may be replaced
+        write_base(out_dir, f'restored {sha}')
+        staging.rename(cache_dir)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    write_base(out_dir, f'restored {sha}')
     print(f'Restored {len(names)} ThinLTO cache entries ({meta["bytes"]} bytes) into {cache_dir}')
     output(status='restored', restored=len(names))
 
@@ -607,7 +609,7 @@ def compare(warm_dir, cold_dir):
     for name in differ[:50]:
         print(f'DIFFERS: {name}')
     output(identical=same, differ=len(differ), missing=len(missing))
-    return bool(differ)
+    return bool(differ or missing or not cold)
 
 
 def same_file(left, right):

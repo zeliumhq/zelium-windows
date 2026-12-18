@@ -612,6 +612,17 @@ class ReproTest(unittest.TestCase):
         self.main_jobs = jobs(self.main.split('\njobs:\n', 1)[1])
         self.stage = steps((STAGE_DIR / 'action.yml').read_text())
 
+    def test_release_uses_fresh_link_and_requires_smoke(self):
+        self.assertIn('cold-link: ${{ inputs.do-release || inputs.repro }}', self.main_jobs['build'])
+        self.assertIn("COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}", BUILD_STEPS_YML.read_text())
+        self.assertIn("env.COLD_LINK == 'false'", self.stage['Start the cache proxy'])
+        self.assertIn('needs: [prepare, build, smoke]', self.main_jobs['publish'])
+
+    def test_signing_credentials_are_for_release_packages_only(self):
+        for line in BUILD_STEPS_YML.read_text().splitlines():
+            if any(name in line for name in ('secrets.AZURE_', 'secrets.WINDOWS_PFX_', 'secrets.EVS_')):
+                self.assertIn("inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main'", line)
+
     def test_never_released(self):
         publish = self.main_jobs['publish']
         self.assertIn('if: inputs.do-release && !inputs.repro\n', publish)
