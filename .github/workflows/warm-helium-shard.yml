@@ -6,6 +6,10 @@ name: Warm up the cache (one shard)
 # slot win-x64-official.helium-<version>-<helium-chromium commit>.shard-<n>, which only a build of
 # exactly that Helium looks at.
 #
+# main.yml's repro build (README.md, "Reproducible builds") runs the same shards on the Helium this
+# repository pins, with zelium's patches whole (build.py --warm-exact), under a slot of that run's
+# own instead of win-x64-official: its build then reads nothing that another build compiled.
+#
 # Who may do what, as in build-steps.yml:
 # - compile runs the build's code (zelium's main, Helium at a release) on a GitHub-hosted Windows
 #   runner, beside the proxy that holds the cache's key: contents: read, nothing to sign with.
@@ -29,8 +33,16 @@ on:
         required: true
         type: string
       helium-commit:
-        description: The helium-windows commit of the release
-        required: true
+        description: The helium-windows commit of the release; empty for the one this repository pins
+        required: false
+        default: ''
+        type: string
+      slot:
+        description: >-
+          The slot the shard's goes under, <slot>.helium-<warm-key>.shard-<shard>: the official x64
+          build's, or a repro build's own (main.yml)
+        required: false
+        default: win-x64-official
         type: string
       zelium-sha:
         description: The zeliumhq/zelium commit (main's)
@@ -49,7 +61,7 @@ permissions:
   contents: read
 
 env:
-  WARM_SLOT: win-x64-official.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
+  WARM_SLOT: ${{ inputs.slot }}.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
 
 jobs:
   compile:
@@ -67,8 +79,13 @@ jobs:
           ZELIUM_SHA: ${{ inputs.zelium-sha }}
         run: |
           if ! [[ "$KEY" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}-[0-9a-f]{12}$ ]] \
-              || ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$ZELIUM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              || ! [[ "$COMMIT" =~ ^([0-9a-f]{40})?$ ]] || ! [[ "$ZELIUM_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::warm-key, helium-commit or zelium-sha is malformed"
+            exit 1
+          fi
+          # reapi-trust-proxy's slot names: 1 to 64 of these characters.
+          if ! [[ "$WARM_SLOT" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
+            echo "::error::'$WARM_SLOT' is not a slot name of at most 64 characters"
             exit 1
           fi
 
@@ -83,6 +100,7 @@ jobs:
       # In place of the helium-windows this repository pins: the release's, and the helium-chromium
       # it pins. Before prepare-environment copies the checkout to the build drive.
       - name: Check out Helium ${{ inputs.warm-key }}
+        if: inputs.helium-commit != ''
         shell: pwsh
         env:
           COMMIT: ${{ inputs.helium-commit }}
@@ -151,6 +169,7 @@ jobs:
         working-directory: ${{ env.ZELIUM_ROOT }}
         env:
           SHARD: ${{ inputs.shard }}/${{ inputs.shards }}
+          HELIUM_COMMIT: ${{ inputs.helium-commit }}
           SISO_REAPI_ADDRESS: ${{ steps.cache-start.outputs.address }}
           ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode }}
         run: |
@@ -158,7 +177,10 @@ jobs:
           # Leave 25 minutes to stop siso (5 at most, see zelium_windows/stage.py), save the
           # manifest and upload it: the shard publishes what it compiled even when its time ran out.
           $env:ZELIUM_STAGE_SECONDS = 360 * 60 - 25 * 60
-          python build.py --ci $started --profile official --warm $env:SHARD
+          $warm = @('--warm', $env:SHARD)
+          # The pinned Helium, which zelium's patches are written against: the build's own tree.
+          if (-not $env:HELIUM_COMMIT) { $warm += '--warm-exact' }
+          python build.py --ci $started --profile official @warm
           $code = $LASTEXITCODE
           if ($code -ne 0 -and $code -ne 42) { throw "build.py failed: $code" }
           $finished = $code -eq 0

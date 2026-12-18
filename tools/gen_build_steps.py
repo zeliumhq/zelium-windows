@@ -104,6 +104,13 @@ on:
         required: false
         default: 'false'
         type: string
+      repro-slot:
+        description: >-
+          A reproducibility build's own slot (main.yml's repro; README.md, "Reproducible builds"):
+          every stage only reads, from this slot and its shards' manifests, without a ThinLTO cache
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -134,6 +141,7 @@ STAGE_CACHE = '''\
           cache-client-key: ${{{{ secrets.ZELIUM_CACHE_CLIENT_KEY }}}}
           cache-warm-key: ${{{{ inputs.warm-key }}}}
           thinlto-check: ${{{{ inputs.thinlto-check }}}}
+          repro-slot: ${{{{ inputs.repro-slot }}}}
 '''
 
 PACKAGE = '''\

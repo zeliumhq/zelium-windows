@@ -1,5 +1,7 @@
 name: Build Zelium for Windows
-run-name: Zelium ${{ inputs.zelium-ref }} for Windows (${{ inputs.arch }}, ${{ inputs.profile }})
+run-name: >-
+  Zelium ${{ inputs.zelium-ref }} for Windows (${{ inputs.arch }}, ${{ inputs.profile }}${{
+  inputs.repro && ', repro' || '' }})
 
 on:
   workflow_dispatch:
@@ -51,6 +53,14 @@ on:
         type: choice
         options: [auto, always, never]
         default: auto
+      repro:
+        description: >-
+          Build from nothing, to compare with a cached build of the same commits (README.md,
+          "Reproducible builds"): shards compile everything into slots of this run's own, and the
+          build reads only those, links without a ThinLTO cache and is never released. Official
+          x64, from main, of a zelium commit on zelium's main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,6 +76,8 @@ jobs:
       warm-key: ${{ steps.resolve.outputs.warm-key }}
       arches: ${{ steps.resolve.outputs.arches }}
       runs-on: ${{ steps.resolve.outputs.runs-on }}
+      repro-slot: ${{ steps.resolve.outputs.repro-slot }}
+      repro-shards: ${{ steps.resolve.outputs.repro-shards }}
     steps:
       - name: Check the inputs and secrets
         env:
@@ -73,6 +85,9 @@ jobs:
           PROFILE: ${{ inputs.profile }}
           DO_RELEASE: ${{ inputs.do-release }}
           JOB_MINUTES: ${{ inputs.job-minutes }}
+          REPRO: ${{ inputs.repro }}
+          ARCH: ${{ inputs.arch }}
+          RUNNER: ${{ inputs.runner }}
         run: |
           if [ "$HAS_TOKEN" != true ]; then
             echo "::error::Set the secret ZELIUM_REPO_TOKEN to a token that can read zeliumhq/zelium"
@@ -80,6 +95,13 @@ jobs:
           fi
           if [ "$DO_RELEASE" = true ] && [ "$PROFILE" != official ]; then
             echo "::error::Only the official profile is released"
+            exit 1
+          fi
+          # Its shards are warm-helium-shard.yml's, which compile the official x64 build on
+          # windows-2025: a build on another image would miss what they compiled.
+          if [ "$REPRO" = true ] && { [ "$DO_RELEASE" = true ] || [ "$PROFILE" != official ] ||
+              [ "$ARCH" != x64 ] || [ "$RUNNER" != windows-2025 ]; }; then
+            echo "::error::A repro build is official x64 on windows-2025, and never released"
             exit 1
           fi
           case "$JOB_MINUTES" in
@@ -105,6 +127,7 @@ jobs:
         env:
           ARCH: ${{ inputs.arch }}
           RUNNER: ${{ inputs.runner }}
+          REPRO: ${{ inputs.repro }}
         run: |
           sha=$(git -C zelium rev-parse HEAD)
           version=$(python3 helium-windows/helium-chromium/utils/helium_version.py --print \
@@ -120,15 +143,30 @@ jobs:
             \[*) runs_on=$(jq -c . <<< "$RUNNER") ;;
             *) runs_on=$(jq -cn --arg label "$RUNNER" '$label') ;;
           esac
+          # A repro build's slot, this run's own (README.md, "Reproducible builds"), and its shards'
+          # under it, which have to fit reapi-trust-proxy's 64 characters.
+          warm_key="$version-${helium_chromium:0:12}"
+          shards=12
+          repro_slot="win-x64-repro-$(printf '%x' "$GITHUB_RUN_ID")"
+          longest="$repro_slot.helium-$warm_key.shard-$shards"
+          if [ "$REPRO" = true ] && [ "${#longest}" -gt 64 ]; then
+            echo "::error::The repro shards' slot $longest is longer than 64 characters"
+            exit 1
+          fi
           {
             echo "sha=$sha"
             echo "version=$version"
             echo "tag=$version-${sha:0:8}"
-            echo "warm-key=$version-${helium_chromium:0:12}"
+            echo "warm-key=$warm_key"
             echo "arches=$arches"
             echo "runs-on=$runs_on"
+            echo "repro-slot=$repro_slot"
+            echo "repro-shards=$(seq -s, 1 "$shards" | sed 's/.*/[&]/')"
           } >> "$GITHUB_OUTPUT"
           echo "zelium $sha, Helium $version, $ARCH on $runs_on"
+          if [ "$REPRO" = true ]; then
+            echo "Repro build: $shards shards into $repro_slot.helium-$warm_key.shard-N" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       # zelium's patches are written against one helium-chromium; helium-windows must pin it.
       - name: Check that helium-windows pins zelium's Helium
@@ -184,6 +222,7 @@ jobs:
           REF: ${{ github.ref }}
           RUNNER: ${{ inputs.runner }}
           SHA: ${{ needs.prepare.outputs.zelium-sha }}
+          REPRO: ${{ inputs.repro }}
         run: |
           # GitHub's own Windows images, by their exact labels. A larger runner's label is a name
           # this organization picked, which a self-hosted runner can carry too, and a JSON array
@@ -224,6 +263,15 @@ jobs:
                 ;;
               *) mode=off why="zelium $SHA is not on zelium's main ($status), and its code gets no cache credentials" ;;
             esac
+          fi
+          # A repro build's shards store what they compile, as only a build that may write does;
+          # the build itself then reads.
+          if [ "$REPRO" = true ]; then
+            if [ "$mode" != write ]; then
+              echo "::error::A repro build needs what a build that writes the cache does: $why"
+              exit 1
+            fi
+            mode=read why="a repro build: it reads what this run's shards compiled, and nothing else"
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Remote cache: $mode ($why)"
@@ -350,9 +398,39 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # A repro build's compiles (README.md, "Reproducible builds"): warm-helium-shard.yml's shards on the
+  # tree this run builds (the Helium this repository pins, zelium's patches whole), each storing
+  # what it compiled under this run's slot. One that fails leaves its compiles to the build.
+  repro-shards:
+    name: Repro shard ${{ matrix.shard }}
+    needs: [prepare, cache]
+    if: inputs.repro
+    strategy:
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.repro-shards) }}
+      fail-fast: false
+    # Only each shard's publish job, which runs no build code, signs.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/warm-helium-shard.yml
+    secrets: inherit
+    with:
+      shard: ${{ matrix.shard }}
+      shards: ${{ strategy.job-total }}
+      warm-key: ${{ needs.prepare.outputs.warm-key }}
+      slot: ${{ needs.prepare.outputs.repro-slot }}
+      zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
+      proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
+      proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
+
   build:
     name: Build ${{ matrix.arch }}
-    needs: [prepare, cache]
+    needs: [prepare, cache, repro-shards]
+    # After a repro build's shards, whichever of them succeeded; or none, in any other build.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.cache.result == 'success'
     strategy:
       matrix:
         arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
@@ -377,11 +455,12 @@ jobs:
       proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
       warm-key: ${{ needs.prepare.outputs.warm-key }}
       thinlto-check: ${{ needs.cache.outputs.thinlto-check }}
+      repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
 
   publish:
     name: Publish
     needs: [prepare, build]
-    if: inputs.do-release
+    if: inputs.do-release && !inputs.repro
     runs-on: ubuntu-latest
     permissions:
       contents: write

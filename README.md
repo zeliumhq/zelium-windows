@@ -83,7 +83,8 @@ Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runne
 `do-release` and `release-to` (a pre-release here, tagged `<helium version>-<zelium commit>`, or the
 Windows files of zelium's `dev` pre-release), `use-cache` (on by default: the remote cache below,
 when its secrets are set and the zelium commit is on zelium's `main`), `thinlto-check` (`auto`,
-`always` or `never`: [ThinLTO cache](#thinlto-cache)).
+`always` or `never`: [ThinLTO cache](#thinlto-cache)), `repro` (a build from nothing:
+[Reproducible builds](#reproducible-builds)).
 
 ### Remote cache
 
@@ -195,6 +196,30 @@ what a build without the cache gives either way. When anything differs, the `thi
 the slot with a reset marker, and the next builds link cold until one publishes a new cache; the
 steps `ThinLTO cache check passed` and `ThinLTO cache check found differences` are what the plan
 counts.
+
+### Reproducible builds
+
+`repro: true` builds the same commits as a cached build would, from nothing, so that the two
+builds' packages can be compared file by file:
+
+```sh
+gh workflow run main.yml -R zeliumhq/zelium-windows --ref main -f repro=true
+```
+
+A truly cold official build is some 45 runner hours of compiling, nine stages and two days. So
+the compiles go to 12 shards of `warm-helium-shard.yml` first, on the tree the build has: the
+Helium this repository pins and zelium's and this repository's patches whole (`build.py --warm N/M
+--warm-exact`). Each stores what it compiled in a slot of this run's own,
+`win-x64-repro-<run id in hex>.helium-<version>-<helium-chromium>.shard-<n>`, and its `publish`
+job signs it as a warm-up shard's. The build then runs as any other, with three differences: its
+slot is `win-x64-repro-<run id in hex>`, which holds no manifest, so it loads only this run's
+shards' manifests; it only reads the cache; and it links without a ThinLTO cache. Nothing it
+compiled, linked or packaged came from another build, while the GN args, and so every action, are
+the ones of a cached build: a build without the cache at all would differ there, as
+helium-windows builds with `use_remoteexec` when it has a cache. A shard that fails leaves its
+compiles to the build: its first stage's summary says how many of the shards' manifests it
+loaded. A repro build is official x64 on `windows-2025` only (as the shards), runs from `main` for a
+zelium commit on zelium's `main` (the shards write), and is never released.
 
 ### Secrets and variables
 

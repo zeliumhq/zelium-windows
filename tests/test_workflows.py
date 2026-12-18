@@ -602,3 +602,73 @@ class ThinltoJobTest(unittest.TestCase):
                 self.assertIn(f'"{name}"', main)
         self.assertIn('endswith("Publish the ThinLTO cache")', main)
         self.assertIn('name: Publish the ThinLTO cache\n', self.job)
+
+
+class ReproTest(unittest.TestCase):
+    """main.yml's repro build reads only what its own shards compiled, and is never released"""
+
+    def setUp(self):
+        self.main = MAIN_YML.read_text()
+        self.main_jobs = jobs(self.main.split('\njobs:\n', 1)[1])
+        self.stage = steps((STAGE_DIR / 'action.yml').read_text())
+
+    def test_never_released(self):
+        publish = self.main_jobs['publish']
+        self.assertIn('if: inputs.do-release && !inputs.repro\n', publish)
+        check = [block for _, block in run_blocks(self.main_jobs['prepare'])
+                 if 'A repro build is official x64' in block]
+        self.assertEqual(len(check), 1)
+        condition = check[0].split('if [ "$REPRO" = true ]', 1)[1].split('::error::A repro', 1)[0]
+        for term in ('[ "$DO_RELEASE" = true ]', '[ "$PROFILE" != official ]', '[ "$ARCH" != x64 ]',
+                     '[ "$RUNNER" != windows-2025 ]'):
+            self.assertIn(term, condition)
+        # As the shards, whose compiles the build has to find.
+        self.assertIn('runs-on: windows-2025\n',
+                      (GITHUB_DIR / 'workflows' / 'warm-helium-shard.yml').read_text())
+
+    def test_build_only_reads(self):
+        script = [block for _, block in run_blocks(self.main_jobs['cache'])
+                  if 'mode=write why=' in block][0]
+        repro = script.split('if [ "$REPRO" = true ]; then', 1)[1]
+        self.assertLess(repro.index('if [ "$mode" != write ]; then'), repro.index('exit 1'))
+        self.assertLess(repro.index('exit 1'), repro.index('mode=read why='))
+        self.assertLess(repro.index('mode=read why='), repro.index('echo "mode=$mode"'))
+        start = self.stage['Start the cache proxy']
+        self.assertIn("CACHE_MODE: ${{ inputs.repro-slot != '' && 'read' || inputs.cache }}", start)
+        self.assertIn("CACHE_SLOT: ${{ inputs.repro-slot || format('win-{0}-{1}', inputs.arch, "
+                      "inputs.profile) }}", start)
+
+    def test_every_stage_gets_the_slot(self):
+        text = BUILD_STEPS_YML.read_text()
+        stages = text.count('- uses: ./.github/actions/stage\n')
+        self.assertGreater(stages, 1)
+        self.assertEqual(text.count('          repro-slot: ${{ inputs.repro-slot }}\n'), stages)
+        self.assertIn("repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}",
+                      self.main_jobs['build'])
+
+    def test_no_thinlto_cache(self):
+        start = self.stage['Start the cache proxy']
+        thinlto_out = start.split('THINLTO_OUT: >-\n', 1)[1].split('\n        ZELIUM_', 1)[0]
+        self.assertIn("inputs.repro-slot == ''", thinlto_out)
+        build = self.stage['Build']
+        thinlto_slot = build.split('ZELIUM_THINLTO_SLOT: >-\n', 1)[1].split('\n        ZELIUM_', 1)[0]
+        self.assertIn("inputs.repro-slot == ''", thinlto_slot)
+
+    def test_shards_compile_the_build_tree_into_the_runs_slot(self):
+        shards = self.main_jobs['repro-shards']
+        self.assertIn('if: inputs.repro\n', shards)
+        self.assertIn('uses: ./.github/workflows/warm-helium-shard.yml\n', shards)
+        self.assertIn('slot: ${{ needs.prepare.outputs.repro-slot }}\n', shards)
+        # The Helium this repository pins: no helium-commit.
+        self.assertNotIn('helium-commit', shards)
+        build = self.main_jobs['build']
+        self.assertIn('repro-shards', build.split('\n    if:', 1)[0])
+        # Without !cancelled(), the skipped shards of any other build would skip it.
+        self.assertIn('if: >-\n      !cancelled() && ', build)
+        self.assertIn('repro_slot="win-x64-repro-$(printf \'%x\' "$GITHUB_RUN_ID")"', self.main)
+        shard = (GITHUB_DIR / 'workflows' / 'warm-helium-shard.yml').read_text()
+        self.assertIn('WARM_SLOT: ${{ inputs.slot }}.helium-${{ inputs.warm-key }}.shard-'
+                      '${{ inputs.shard }}\n', shard)
+        self.assertIn("if (-not $env:HELIUM_COMMIT) { $warm += '--warm-exact' }", shard)
+        self.assertIn("- name: Check out Helium ${{ inputs.warm-key }}\n"
+                      "        if: inputs.helium-commit != ''\n", shard)

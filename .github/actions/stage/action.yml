@@ -52,6 +52,12 @@ inputs:
       cache"): a stage that finishes a build linked with a restored cache leaves packaging to the
       package job, which links chrome.dll again without the cache and compares
     default: 'false'
+  repro-slot:
+    description: >-
+      A reproducibility build's own slot (main.yml's repro; README.md, "Reproducible builds"): the
+      cache is read-only, from this slot and the warm-up manifests under it, and there is no
+      ThinLTO cache
+    default: ''
 outputs:
   finished:
     description: The build is complete
@@ -272,12 +278,13 @@ runs:
       shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}
-        CACHE_MODE: ${{ inputs.cache }}
-        CACHE_SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
+        CACHE_MODE: ${{ inputs.repro-slot != '' && 'read' || inputs.cache }}
+        CACHE_SLOT: ${{ inputs.repro-slot || format('win-{0}-{1}', inputs.arch, inputs.profile) }}
         CACHE_PROXY_SHA256: ${{ inputs.cache-proxy-sha256 }}
         CACHE_WARM_KEY: ${{ inputs.cache-warm-key }}
         THINLTO_OUT: >-
           ${{ inputs.arch == 'x64' && inputs.profile == 'official' && inputs.restore != 'true'
+          && inputs.repro-slot == ''
           && format('{0}\zelium-thinlto\restore.tar.zst', runner.temp) || '' }}
         ZELIUM_CACHE_ENDPOINT: ${{ inputs.cache-endpoint }}
         ZELIUM_CACHE_CA_CERT: ${{ inputs.cache-ca-cert }}
@@ -324,6 +331,7 @@ runs:
         # verified, for build.py to unpack; marked in each stage of a build that publishes it.
         ZELIUM_THINLTO_SLOT: >-
           ${{ inputs.arch == 'x64' && inputs.profile == 'official' && steps.cache-start.outputs.mode != ''
+          && inputs.repro-slot == ''
           && format('win-{0}-{1}.thinlto', inputs.arch, inputs.profile) || '' }}
         ZELIUM_THINLTO_ARCHIVE: >-
           ${{ steps.cache-start.outputs.thinlto == 'verified'

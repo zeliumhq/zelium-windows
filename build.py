@@ -15,7 +15,9 @@ continues in the same tree (see .github/actions/stage and zelium_windows/stage.p
 With --warm SHARD/SHARDS (the remote cache's warm-up for a newer Helium,
 .github/workflows/warm-helium-shard.yml), zelium's patches go in file by file, as far as they apply
 (zelium_windows/warm.py), and the build compiles only this shard's share of the compiles; a
-compile that fails is reported, not fatal.
+compile that fails is reported, not fatal. With --warm-exact as well (a reproducibility build's
+shards, main.yml's repro), zelium's patches go in whole, as a build applies them: the shard compiles
+exactly what the build will.
 
 With ZELIUM_REMOTE_CACHE=read|write and SISO_REAPI_ADDRESS set to reapi-trust-proxy, siso looks
 results up in zelium's remote cache and runs every step itself (zelium_windows/remote_cache.py).
@@ -91,6 +93,9 @@ def parse_args():
                         help='zeliumhq/zelium checkout. Default: %(default)s')
     parser.add_argument('--warm', metavar='SHARD/SHARDS',
                         help='Compile one shard of the remote cache warm-up (see above)')
+    parser.add_argument('--warm-exact', action='store_true',
+                        help='With --warm: apply zelium\'s patches whole, as a build does, for the '
+                        'Helium this repository pins (see above)')
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument('--tarball', dest='tarball', action='store_true',
                          help='Download prepared Chromium archives (default for x64)')
@@ -111,6 +116,8 @@ def parse_args():
             parser.error(f'--warm takes SHARD/SHARDS, 1 <= SHARD <= SHARDS <= {warm.MAX_SHARDS}')
         if args.profile != 'official' or args.arm:
             parser.error('--warm builds the official x64 profile only')
+    elif args.warm_exact:
+        parser.error('--warm-exact goes with --warm')
     args.zelium = args.zelium.resolve()
     if not (args.zelium / 'patches' / 'series').is_file():
         parser.error(f'no zelium checkout at {args.zelium}; check out zeliumhq/zelium there or '
@@ -134,7 +141,7 @@ def prepare_source(args, revision):
     # zelium's, at the point its Linux build applies them: after Helium's patches, before the
     # substitutions (which zelium's patches are not written against).
     patch_bin = source._PATCH_BIN  # pylint: disable=protected-access
-    if args.warm:
+    if args.warm and not args.warm_exact:
         warm.apply_zelium(SOURCE_TREE, args.zelium, patch_bin,
                           SOURCE_TREE.parent / 'zelium-warm.json')
     else:

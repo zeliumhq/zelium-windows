@@ -55,6 +55,13 @@ on:
         required: false
         default: 'false'
         type: string
+      repro-slot:
+        description: >-
+          A reproducibility build's own slot (main.yml's repro; README.md, "Reproducible builds"):
+          every stage only reads, from this slot and its shards' manifests, without a ThinLTO cache
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -99,6 +106,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -242,6 +250,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -385,6 +394,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -528,6 +538,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -671,6 +682,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -814,6 +826,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -957,6 +970,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1100,6 +1114,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1243,6 +1258,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1386,6 +1402,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1529,6 +1546,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1672,6 +1690,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1815,6 +1834,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -1958,6 +1978,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2101,6 +2122,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2244,6 +2266,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2387,6 +2410,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2530,6 +2554,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2673,6 +2698,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2816,6 +2842,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -2959,6 +2986,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -3102,6 +3130,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -3245,6 +3274,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -3388,6 +3418,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - uses: ./.github/actions/package
         id: package
         if: steps.stage.outputs.package-here == 'true'
@@ -3524,6 +3555,7 @@ jobs:
           cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
+          repro-slot: ${{ inputs.repro-slot }}
       - name: Check that the build is complete
         if: steps.stage.outputs.finished != 'true'
         run: throw 'The saved tree did not finish building'
