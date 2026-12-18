@@ -18,10 +18,10 @@ on:
         required: false
         type: string
         default: ""
-      version-product:
+      legacy:
         required: false
-        type: string
-        default: Zelium
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       run-id:
@@ -33,13 +33,12 @@ on:
         type: choice
         options: [x64, arm64]
         default: x64
-      version-product:
+      legacy:
         description: >-
-          chrome.exe's ProductName: Zelium, or Helium for a build of a zelium from before
-          2026-12-18, when the Windows version resources became zelium's
-        type: choice
-        options: [Zelium, Helium]
-        default: Zelium
+          A build of a zelium from before 59cbd47 (2026-12-18): chrome.exe says Helium and the
+          installed program Chromium
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -112,9 +111,12 @@ jobs:
           ARCH: ${{ inputs.arch }}
           HELIUM: ${{ steps.versions.outputs.helium }}
           CHROMIUM: ${{ steps.versions.outputs.chromium }}
-          VERSION_PRODUCT: ${{ inputs.version-product || 'Zelium' }}
+          LEGACY: ${{ inputs.legacy }}
         run: |
           ls -la "$RUNNER_TEMP/packages"
+          legacy=()
+          if [ "$LEGACY" = true ]; then
+            legacy=(--legacy)
+          fi
           python tools/smoke_packages.py "$RUNNER_TEMP/packages" --arch "$ARCH" \
-            --helium-version "$HELIUM" --chromium-version "$CHROMIUM" \
-            --version-product "$VERSION_PRODUCT"
+            --helium-version "$HELIUM" --chromium-version "$CHROMIUM" "${legacy[@]}"

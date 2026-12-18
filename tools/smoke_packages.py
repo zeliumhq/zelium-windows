@@ -5,7 +5,7 @@
 """Smoke test of a build's packages on a GitHub-hosted Windows runner (smoke.yml).
 
     python tools/smoke_packages.py DIR --arch x64 --helium-version 0.23.3.1 \
-        --chromium-version 159.0.8154.58 [--version-product Zelium]
+        --chromium-version 159.0.8154.58 [--legacy]
 
 DIR holds the build's zelium_<version>-<commit>_<cpu>-windows.zip and -installer.exe. Each is
 checked for what zelium ships in it and started with tools/smoke.py (headless, with the sandbox,
@@ -115,8 +115,8 @@ def portable(args, checks):
                 checks)
     info = version_info(top / 'chrome.exe')
     print(f'chrome.exe: {info}', flush=True)
-    if info.get('ProductName') != args.version_product:
-        checks.fail(f'chrome.exe names {info.get("ProductName")!r}, not {args.version_product!r}')
+    if info.get('ProductName') != args.product_name:
+        checks.fail(f'chrome.exe names {info.get("ProductName")!r}, not {args.product_name!r}')
     if info.get('FileVersion') != args.helium_version:
         checks.fail(f'chrome.exe is version {info.get("FileVersion")!r}, not Helium\'s '
                     f'{args.helium_version}')
@@ -186,7 +186,7 @@ def installer(args, checks):
     if len(entries) != 1:
         checks.fail(f'installation: want one entry among the installed programs for '
                     f'{exe.parent}, found {len(entries)}')
-    elif args.version_product not in str(entries[0][1].get('DisplayName', '')):
+    elif args.entry_name not in str(entries[0][1].get('DisplayName', '')):
         checks.fail(f'installation: its entry is named {entries[0][1].get("DisplayName")!r}')
     smoke('installer', exe, args, checks)
 
@@ -197,10 +197,12 @@ def main():
     parser.add_argument('--arch', required=True, choices=('x64', 'arm64'))
     parser.add_argument('--helium-version', required=True)
     parser.add_argument('--chromium-version', required=True)
-    parser.add_argument('--version-product', default='Zelium',
-                        help="chrome.exe's ProductName: Helium for a zelium from before "
-                             '2026-12-18, when the version resources became Zelium\'s')
+    parser.add_argument('--legacy', action='store_true',
+                        help='a build of a zelium from before 59cbd47 (2026-12-18), whose '
+                             'chrome.exe says Helium and whose installed program Chromium')
     args = parser.parse_args()
+    args.product_name = 'Helium' if args.legacy else 'Zelium'
+    args.entry_name = 'Chromium' if args.legacy else 'Zelium'
     args.dir = args.dir.resolve()
     args.work = Path(tempfile.mkdtemp(prefix='zelium-smoke-'))
 

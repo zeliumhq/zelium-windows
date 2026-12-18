@@ -13,4 +13,4 @@ jobs:
     with:
       arch: x64
       run-id: "49967738821"
-      version-product: Helium
+      legacy: true
