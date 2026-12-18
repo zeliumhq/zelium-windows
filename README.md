@@ -266,6 +266,21 @@ compiles to the build: its first stage's summary says how many of the shards' ma
 loaded. A repro build is official x64 on `windows-2025` only (as the shards), runs from `main` for a
 zelium commit on zelium's `main` (the shards write), and is never released.
 
+Compare unsigned builds with the same zelium and zelium-windows commits, using Python 3.11+
+and 7-Zip with NSIS and PE support. Use a fresh directory for each artifact.
+
+```sh
+gh run download "$CACHED" -n zelium-windows-x64 -D cached
+gh run download "$REPRO" -n zelium-windows-x64 -D repro
+python3 tools/compare_builds.py cached repro
+```
+
+The check compares each package byte for byte, extracts both installers without executing
+them, verifies that their setup programs and archives match within each build, and reports
+differences by path in the portable and installed trees. Any difference fails the check.
+The two builds of zelium `a2649e1` differed in `chrome.dll` in both trees, even though neither
+restored a previous link. Their matching file counts do not establish reproducibility.
+
 ### Secrets and variables
 
 | Name | |
