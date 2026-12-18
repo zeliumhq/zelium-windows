@@ -1,0 +1,16 @@
+name: smoke try (temporary)
+on:
+  push:
+    branches: [smoke-gate]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    uses: ./.github/workflows/smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      arch: x64
+      run-id: "49967738821"
+      version-product: Helium
