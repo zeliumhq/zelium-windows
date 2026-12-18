@@ -134,7 +134,7 @@ it, in parallel jobs, so that the build finds most of its compiles in the cache.
 
 ```sh
 gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-windows --ref main \
-    -f helium-tag=0.23.3.1 -f shards=12
+    -f helium-tag=0.23.3.1 -f shards=16
 ```
 
 - `check` takes a published imputnet/helium-windows release only, resolves its tag to a commit
@@ -159,8 +159,15 @@ gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-windows --ref main \
   -load-ac-slot`), each only after `gh attestation verify` against `warm-helium-shard.yml`. A
   build of another Helium never looks at them.
 
-A shard needs about 20 minutes to prepare the tree. The organization runs at most 20 jobs at once,
-for all its repositories; shards beyond the free slots wait.
+A shard needs about 20 minutes to prepare the tree. Then it runs some 10,400 steps that every
+shard needs before its own share, 4,300 of them compiles and 5,500 actions: the host tools that
+generate sources (`protoc`, `torque`, `flatc`, the tablegens) and what they link (Skia, base, ICU,
+BoringSSL, Perfetto). Runners also differ: in the 0.23.3.1 warm-up (12 shards, 47,603 compiles),
+one shard had run half as many steps as another after the first hour, on the same shared work,
+and took 5 h 14 min of its 6 h where the fastest took 2 h 19 min. So the default is the most
+shards, 16. A shard that runs out of time stops siso cleanly and publishes what it compiled, and
+the build compiles the rest. The organization runs at most 20 jobs at once, for all its
+repositories; shards beyond the free slots wait.
 
 ### ThinLTO cache
 
@@ -207,7 +214,7 @@ gh workflow run main.yml -R zeliumhq/zelium-windows --ref main -f repro=true
 ```
 
 A truly cold official build is some 45 runner hours of compiling, nine stages and two days. So
-the compiles go to 12 shards of `warm-helium-shard.yml` first, on the tree the build has: the
+the compiles go to 16 shards of `warm-helium-shard.yml` first, on the tree the build has: the
 Helium this repository pins and zelium's and this repository's patches whole (`build.py --warm N/M
 --warm-exact`). Each stores what it compiled in a slot of this run's own,
 `win-x64-repro-<run id in hex>.helium-<version>-<helium-chromium>.shard-<n>`, and its `publish`

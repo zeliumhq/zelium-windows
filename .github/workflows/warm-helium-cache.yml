@@ -29,10 +29,12 @@ on:
       shards:
         description: >-
           How many parallel jobs to split the compiles into, 1 to 16. The organization runs at most
-          20 jobs at a time (all its repositories together); more shards than free slots just wait
+          20 jobs at a time (all its repositories together); more shards than free slots just wait.
+          Fewer than 16 can leave a shard on a slow runner without the time to finish (README.md,
+          "Cache warm-up")
         required: false
         type: number
-        default: 12
+        default: 16
 
 permissions:
   contents: read

@@ -146,7 +146,7 @@ jobs:
           # A repro build's slot, this run's own (README.md, "Reproducible builds"), and its shards'
           # under it, which have to fit reapi-trust-proxy's 64 characters.
           warm_key="$version-${helium_chromium:0:12}"
-          shards=12
+          shards=16
           repro_slot="win-x64-repro-$(printf '%x' "$GITHUB_RUN_ID")"
           longest="$repro_slot.helium-$warm_key.shard-$shards"
           if [ "$REPRO" = true ] && [ "${#longest}" -gt 64 ]; then
