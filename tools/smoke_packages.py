@@ -124,8 +124,12 @@ def portable(args, checks):
 
 
 def installations(local):
-    """The browsers installed for this user, in <product> or <company>/<product> of local"""
-    return [*local.glob('*/Application/chrome.exe'), *local.glob('*/*/Application/chrome.exe')]
+    """The browsers installed for this user, in <product> or <company>/<product> of local
+
+    Resolved, since %LOCALAPPDATA% holds a junction to itself ("Application Data") through which
+    every installation shows up a second time."""
+    return {path.resolve() for pattern in ('*/Application/chrome.exe', '*/*/Application/chrome.exe')
+            for path in local.glob(pattern)}
 
 
 def installed_entries():
@@ -149,7 +153,7 @@ def installer(args, checks):
         checks.results['installer'] = 'failed (missing)'
         return
     local = Path(os.environ['LOCALAPPDATA'])
-    before = set(installations(local))
+    before = installations(local)
     print(f'::group::installer: {setup.name} /S', flush=True)
     start = time.monotonic()
     try:
@@ -162,7 +166,7 @@ def installer(args, checks):
         checks.fail(f'installer: /S ended with {status}')
         checks.results['installer'] = 'failed (install)'
         return
-    found = sorted(set(installations(local)) - before)
+    found = sorted(installations(local) - before)
     if len(found) != 1:
         checks.fail(f'installer: want one new Application\\chrome.exe under {local}, found '
                     f'{[str(path) for path in found]}')
