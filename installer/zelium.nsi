@@ -27,7 +27,7 @@
 
 ; --- Product Information ---
 !define PRODUCT_NAME "Zelium"
-!define PRODUCT_PUBLISHER "The zelium Authors"
+!define PRODUCT_PUBLISHER "The Zelium Authors"
 
 ; --- Installer Configuration ---
 Name "${PRODUCT_NAME} ${DISPLAY_VERSION}"
@@ -84,7 +84,7 @@ VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${PRODUCT_NAME} Installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${DISPLAY_VERSION}"
-VIAddVersionKey "LegalCopyright" "Copyright The zelium Authors"
+VIAddVersionKey "LegalCopyright" "Copyright The Zelium Authors"
 
 ; =============================================================================
 ; Custom Install Type Page
