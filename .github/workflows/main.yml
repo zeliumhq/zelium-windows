@@ -457,9 +457,72 @@ jobs:
       thinlto-check: ${{ needs.cache.outputs.thinlto-check }}
       repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
 
+  # The packages start and work on a GitHub-hosted runner (smoke.yml): the portable zip and the
+  # installer, each headless with its sandbox. Nothing is published without it.
+  smoke:
+    name: Smoke test
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && !inputs.repro }}
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
+      fail-fast: false
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/smoke.yml
+    with:
+      arch: ${{ matrix.arch }}
+
+  # GitHub refuses GITHUB_TOKEN a new ref on a commit whose .github/workflows differ from main's,
+  # unless a branch or another ref that is not a tag points at that commit already (checked
+  # 2026-12-18). main's workflows may change during a build of many hours, so at the start, while
+  # this commit is main's newest, refs/zelium-builds/<run id> points at it; the publish job then
+  # tags it and deletes that ref. The refs of runs over 14 days old go here.
+  anchor:
+    name: Hold the commit for the release
+    if: inputs.do-release && !inputs.repro && inputs.release-to == 'zelium-windows'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read  # the age of earlier runs, whose refs it deletes
+    steps:
+      - name: Point refs/zelium-builds/${{ github.run_id }} at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref="zelium-builds/$GITHUB_RUN_ID"
+          made=false
+          for attempt in 1 2 3; do
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/$ref" \
+                -f "sha=$GITHUB_SHA" --silent ||
+              [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/$ref" --jq .object.sha)" = "$GITHUB_SHA" ]; then
+              made=true && break
+            fi
+            sleep $((15 * attempt))
+          done
+          if [ "$made" = true ]; then
+            echo "refs/$ref -> $GITHUB_SHA"
+          else
+            echo "::warning::Could not point refs/$ref at $GITHUB_SHA; if main's workflows change before the release, its tag has to be made by hand (the publish job says how)"
+          fi
+          cutoff=$(($(date +%s) - 14 * 24 * 3600))
+          for old in $(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/zelium-builds/" --jq '.[].ref' || true); do
+            run=${old##*/}
+            [[ "$run" =~ ^[0-9]+$ ]] && [ "$run" != "$GITHUB_RUN_ID" ] || continue
+            # Only a run that is old or gone (404): one that can't be looked up now keeps its ref.
+            if created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .created_at 2>&1); then
+              [ "$(date -d "$created" +%s)" -lt "$cutoff" ] || continue
+            elif [[ "$created" != *"HTTP 404"* ]]; then
+              continue
+            fi
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old" --silent && echo "Deleted $old" || true
+          done
+
   publish:
     name: Publish
-    needs: [prepare, build]
+    needs: [prepare, build, smoke]
     if: inputs.do-release && !inputs.repro
     runs-on: ubuntu-latest
     permissions:
@@ -527,11 +590,38 @@ jobs:
             echo
             cat verification.md
           } > notes.md
+          # The tag first (the anchor job's ref lets this run make it even after main's workflows
+          # changed), then the release on it. A tag there already is used only if it is on this
+          # commit: one on another (a build of the same zelium from an older commit here) is an error.
+          tag() {
+            local out existing
+            existing=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" \
+                "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+              awk '{ sha = $1 } /\^\{\}$/ { peeled = $1 } END { print (peeled != "" ? peeled : sha) }')
+            if [ "$existing" = "$GITHUB_SHA" ]; then
+              return 0
+            elif [ -n "$existing" ]; then
+              echo "::error::The tag $TAG is on $existing already, not on this build's $GITHUB_SHA"
+              exit 1
+            fi
+            if out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" \
+                -f "sha=$GITHUB_SHA" 2>&1); then
+              echo "Tagged $GITHUB_SHA as $TAG"
+              return 0
+            fi
+            echo "$out"
+            if [[ "$out" == *"HTTP 403"*"Resource not accessible by integration"* ]]; then
+              echo "::error::GitHub refused this job the tag $TAG on $GITHUB_SHA (HTTP 403): main's .github/workflows differ from this commit's, and no refs/zelium-builds/$GITHUB_RUN_ID points at it. Make the tag with a token that may change workflows, then re-run this job: gh api -X POST repos/$GITHUB_REPOSITORY/git/refs -f ref=refs/tags/$TAG -f sha=$GITHUB_SHA"
+              exit 1
+            fi
+            return 1
+          }
           publish() {
             if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/* SHA256SUMS.txt
             else
-              gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              tag &&
+              gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
                 --title "Zelium $TAG" --notes-file notes.md dist/* SHA256SUMS.txt
             fi
           }
@@ -542,6 +632,11 @@ jobs:
             echo "::warning::Publishing failed (attempt $attempt of 4); trying again"
             sleep $((15 * attempt))
           done
+          # The tag is there: the anchor job's ref has done its job.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/zelium-builds/$GITHUB_RUN_ID" --silent 2> /dev/null; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/zelium-builds/$GITHUB_RUN_ID" --silent ||
+              echo "::warning::Could not delete refs/zelium-builds/$GITHUB_RUN_ID"
+          fi
 
       - name: Publish to zelium's dev pre-release
         if: inputs.release-to == 'zelium-dev'

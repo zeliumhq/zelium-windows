@@ -23,9 +23,10 @@ Runs on Linux and Windows with nothing but Python's standard library: a copy of 
    renderer still answers, and the profile holds no crash dump.
 7. Browser.close ends the browser within 30 s with exit status 0.
 
-A failure from 2 on is tried once more (--attempts) with a fresh profile: a slow or unlucky start
-of a runner shouldn't stop a release, a browser that fails twice should. A wrong version or name
-is never tried again. Exits 0 when everything passed, 1 otherwise; the browser's log is printed on
+A failure to start, connect or load the page is tried once more (--attempts) with a fresh
+profile: a slow or unlucky start of a runner shouldn't stop a release, a browser that fails twice
+should. A crash, a crash dump, a hang or a bad exit status is never tried again, so that a browser
+that crashes every other time doesn't pass on its second try; nor is a wrong version or name. Exits 0 when everything passed, 1 otherwise; the browser's log is printed on
 a failure.
 """
 
@@ -61,6 +62,10 @@ class SmokeError(Exception):
     def __init__(self, message, retry=True):
         super().__init__(message)
         self.retry = retry
+
+
+class ProtocolError(SmokeError):
+    """The browser answered a call with an error; the connection itself is fine"""
 
 
 def log(message):
@@ -158,7 +163,7 @@ class DevTools:
                 raise SmokeError(f'{method} got no answer within {timeout} s') from error
             if reply.get('id') == self.next_id:
                 if 'error' in reply:
-                    raise SmokeError(f'{method} failed: {reply["error"]}')
+                    raise ProtocolError(f'{method} failed: {reply["error"]}')
                 return reply.get('result', {})
             if 'method' in reply:
                 self.events.append(reply)
@@ -301,21 +306,27 @@ def evaluate(devtools, session, expression):
     result = devtools.call('Runtime.evaluate', {'expression': expression, 'returnByValue': True},
                            session=session)
     if 'exceptionDetails' in result:
-        raise SmokeError(f'{expression} threw: {result["exceptionDetails"]}')
+        raise ProtocolError(f'{expression} threw: {result["exceptionDetails"]}')
     return result['result'].get('value')
 
 
 def wait_for(devtools, session, expression, want, what):
     deadline = time.monotonic() + PAGE_TIMEOUT
-    value = None
+    value = error = None
     while time.monotonic() < deadline:
-        value = evaluate(devtools, session, expression)
-        if want(value):
-            return value
+        try:
+            value, error = evaluate(devtools, session, expression), None
+        except ProtocolError as failure:  # between two documents there is nothing to evaluate in
+            error = failure
+        else:
+            if want(value):
+                return value
         if devtools.crashes():
-            raise SmokeError(f'a target crashed while waiting for {what}: {devtools.crashes()}')
+            raise SmokeError(f'a target crashed while waiting for {what}: {devtools.crashes()}',
+                             retry=False)
         time.sleep(0.25)
-    raise SmokeError(f'{what}: still {value!r} after {PAGE_TIMEOUT} s')
+    raise SmokeError(f'{what}: still {value!r} after {PAGE_TIMEOUT} s'
+                     + (f' ({error})' if error else ''))
 
 
 def check_version_flag(path, product, helium, chromium, env):
@@ -398,19 +409,20 @@ def run_once(args, work, env):
         while time.monotonic() < browser.started + args.alive:
             if browser.process.poll() is not None:
                 raise SmokeError(f'the browser exited with status {browser.process.returncode} '
-                                 f'{time.monotonic() - browser.started:.0f} s after its start')
+                                 f'{time.monotonic() - browser.started:.0f} s after its start',
+                                 retry=False)
             if devtools.crashes():
-                raise SmokeError(f'a target crashed: {devtools.crashes()}')
+                raise SmokeError(f'a target crashed: {devtools.crashes()}', retry=False)
             evaluate(devtools, page, '1 + 1')
             time.sleep(1)
         if evaluate(devtools, page, 'document.title') != want_title:
-            raise SmokeError('the page lost its title')
+            raise SmokeError('the page lost its title', retry=False)
         http_json(port, '/json/version')
         if devtools.crashes():
-            raise SmokeError(f'a target crashed: {devtools.crashes()}')
+            raise SmokeError(f'a target crashed: {devtools.crashes()}', retry=False)
         dumps = browser.crash_dumps()
         if dumps:
-            raise SmokeError(f'crash dumps in the profile: {dumps}')
+            raise SmokeError(f'crash dumps in the profile: {dumps}', retry=False)
         log(f'still running {time.monotonic() - browser.started:.0f} s after the start')
 
         # A clean exit.
@@ -422,12 +434,13 @@ def run_once(args, work, env):
             status = browser.process.wait(timeout=CLOSE_TIMEOUT)
         except subprocess.TimeoutExpired as error:
             raise SmokeError(f'the browser did not exit within {CLOSE_TIMEOUT} s of '
-                             'Browser.close') from error
+                             'Browser.close', retry=False) from error
         if status != 0:
-            raise SmokeError(f'the browser exited with status {status} after Browser.close')
+            raise SmokeError(f'the browser exited with status {status} after Browser.close',
+                             retry=False)
         dumps = browser.crash_dumps()
         if dumps:
-            raise SmokeError(f'crash dumps in the profile: {dumps}')
+            raise SmokeError(f'crash dumps in the profile: {dumps}', retry=False)
         log('closed with status 0')
         passed = True
     except (OSError, ValueError, KeyError) as error:
