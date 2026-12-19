@@ -75,5 +75,10 @@ def windows_args(arm, profile):
     # dev=False also downloads Helium's PGO profile, when there is one.
     helium = gn.args(arm, dev=profile != 'official')
     if profile == 'official':
-        return merge(helium, _OFFICIAL, pgo.official_args(arm, parse(helium), SOURCE_TREE))
+        flags = pgo.official_args(arm, parse(helium), SOURCE_TREE)
+        if not arm:
+            # Keep PGO and ThinLTO. LLD can order equally weighted functions by the
+            # order of profile records, changing chrome.dll across x64 builds.
+            flags['enable_call_graph_profile_sort'] = 'false'
+        return merge(helium, _OFFICIAL, flags)
     return merge(helium, _FAST)

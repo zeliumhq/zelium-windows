@@ -136,6 +136,8 @@ class ThinltoTest(unittest.TestCase):
             self.assertNotEqual(one, thinlto.salt(self.tmp / 'a/src/out/Default'))
         # Another code generation flag: another salt.
         self.assertNotEqual(one, thinlto.salt(make_tree(self.tmp / 'c', ldflag='/opt:lldlto=3')))
+        reordered = make_tree(self.tmp / 'order', ldflag='/opt:lldlto=2 /call-graph-profile-sort:no')
+        self.assertNotEqual(one, thinlto.salt(reordered))
         out = make_tree(self.tmp / 'd')
         (out / 'obj' / 'chrome' / 'chrome_dll.ninja').unlink()
         with self.assertRaises(thinlto.Refused):

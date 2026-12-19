@@ -286,6 +286,11 @@ differences by path in the portable and installed trees. Any difference fails th
 The two builds of zelium `a2649e1` differed in `chrome.dll` in both trees, even though neither
 restored a previous link. Their matching file counts do not establish reproducibility.
 
+The official x64 build keeps PGO and ThinLTO but disables LLD's call graph profile sort.
+This keeps tied profile weights from making function placement in `chrome.dll` depend on
+the order of the profile records.
+Changing the link flags also invalidates the previous ThinLTO archive.
+
 ### Secrets and variables
 
 | Name | |

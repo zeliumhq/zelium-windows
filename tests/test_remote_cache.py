@@ -123,6 +123,19 @@ class GnArgsTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {**environ, 'PATH': path}):
                 return gn_args.parse(gn_args.windows_args(False, 'fast'))
 
+    def test_official_x64_uses_stable_link_order_with_pgo(self):
+        from scripts import gn
+        with mock.patch.object(gn, 'fetch_pgo_profile', return_value=True), \
+                mock.patch.object(gn_args.pgo, 'is_profile', return_value=True):
+            x64 = gn_args.parse(gn_args.windows_args(False, 'official'))
+            arm = gn_args.parse(gn_args.windows_args(True, 'official'))
+        self.assertEqual(x64['enable_call_graph_profile_sort'], 'false')
+        self.assertEqual(x64['is_official_build'], 'true')
+        self.assertEqual(x64['pgo_data_path'], '"//chrome/build/pgo_profiles/helium.profdata"')
+        self.assertEqual(x64.get('chrome_pgo_phase', '2'), '2')
+        self.assertNotIn('enable_call_graph_profile_sort', arm)
+        self.assertNotIn('enable_call_graph_profile_sort', self._windows_args({}))
+
     def test_helium_windows_args_with_the_cache(self):
         with mock.patch.dict(os.environ):
             os.environ.pop('SISO_REAPI_ADDRESS', None)
