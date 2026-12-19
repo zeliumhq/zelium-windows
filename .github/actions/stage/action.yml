@@ -380,11 +380,13 @@ runs:
     # the cache gives either way; build-steps.yml's thinlto job publishes the archive only when
     # nothing differs, and resets the slot when anything does. A link that does not finish in
     # time puts the build back as it was.
+    # Only Package sets save-tree to false. Earlier stages must hand off the original
+    # chrome.dll and cache so the comparison covers the link that used the restored cache.
     - name: Check the ThinLTO cache
       id: thinlto-check
       if: >-
-        inputs.thinlto-check == 'true' && inputs.arch == 'x64' && inputs.profile == 'official' &&
-        steps.build.outputs.finished == 'true'
+        inputs.save-tree == 'false' && inputs.thinlto-check == 'true' &&
+        inputs.arch == 'x64' && inputs.profile == 'official' && steps.build.outputs.finished == 'true'
       continue-on-error: true
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}

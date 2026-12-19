@@ -547,6 +547,21 @@ class ThinltoStepsTest(unittest.TestCase):
         self.assertIn('Get-CacheSigner $BuildSigner', fetch)
         self.assertIn('-max-size $ThinltoMaxSize', fetch)
 
+    def test_only_the_package_job_relinks_for_comparison(self):
+        condition = TreeHandoffTest.condition(self.steps['Check the ThinLTO cache'])
+        self.assertIn("inputs.save-tree == 'false' &&", condition)
+        self.assertIn("inputs.thinlto-check == 'true'", condition)
+        self.assertIn("steps.build.outputs.finished == 'true'", condition)
+        workflow = jobs(BUILD_STEPS_YML.read_text().split('\njobs:\n', 1)[1])
+        callers = {name: job for name, job in workflow.items() if 'uses: ./.github/actions/stage' in job}
+        self.assertIn('stage-1', callers)
+        self.assertIn('package', callers)
+        self.assertRegex(self.text, r"  save-tree:\n(?:    .*\n)*?    default: 'true'")
+        for name, job in callers.items():
+            with self.subTest(job=name):
+                self.assertIn('thinlto-check: ${{ inputs.thinlto-check }}', job)
+                self.assertEqual('save-tree: false' in job, name == 'package')
+
     def test_a_checked_build_is_packaged_after_the_check(self):
         build = self.steps['Build']
         self.assertIn('$packageHere = $finished -and -not $checkThere', build)
