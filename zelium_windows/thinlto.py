@@ -170,8 +170,11 @@ def set_times(path, when):
 def salt(out_dir):
     out_dir = Path(out_dir)
     src_dir = out_dir.parent.parent
+    key = os.environ.get('HELIUM_KEY', '')
+    if not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){3}-[0-9a-f]{12}', key):
+        raise Refused('missing or invalid Helium version and revision')
     digest = hashlib.sha256(b'zelium-thinlto-win-salt-1\0')
-    digest.update(os.environ.get('HELIUM_KEY', '').encode() + b'\0')
+    digest.update(key.encode() + b'\0')
     llvm = src_dir / 'third_party' / 'llvm-build' / 'Release+Asserts'
     if regular(llvm / 'cr_build_revision'):
         digest.update(read_regular(llvm / 'cr_build_revision', 4096))

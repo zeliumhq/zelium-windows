@@ -112,9 +112,20 @@ class ThinltoTest(unittest.TestCase):
         patcher = mock.patch.object(thinlto, 'lld_sets_access_times', return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
-        environ = mock.patch.dict(os.environ, {'GITHUB_OUTPUT': ''})
+        environ = mock.patch.dict(os.environ, GITHUB_OUTPUT='', HELIUM_KEY='0.23.0.1-0123456789ab')
         environ.start()
         self.addCleanup(environ.stop)
+
+    def test_refuse_unscoped_cache(self):
+        out = make_tree(self.tmp / 'build')
+        for key in (None, '', '0.23.0.1', '0.23.0.1-0123456789ab\n', '0.23.0.1-0123456789az'):
+            with self.subTest(key=key), mock.patch.dict(os.environ):
+                if key is None:
+                    os.environ.pop('HELIUM_KEY')
+                else:
+                    os.environ['HELIUM_KEY'] = key
+                with self.assertRaisesRegex(thinlto.Refused, 'Helium version and revision'):
+                    thinlto.salt(out)
 
     def test_salt(self):
         one = thinlto.salt(make_tree(self.tmp / 'a'))

@@ -86,7 +86,7 @@ outputs:
     value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.base || '' }}
   thinlto-check:
     description: "'true' when this stage left the check of that archive to the package job"
-    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.build.outputs.thinlto-check || '' }}
+    value: ${{ steps.build.outputs.thinlto-check || '' }}
   thinlto-verdict:
     description: >-
       The package job's check: identical, differ, or incomplete (the link without the cache did
@@ -359,9 +359,11 @@ runs:
         # A build that linked with a restored ThinLTO cache, which main.yml's plan wants checked,
         # is packaged by the package job, after the check there (see Check the ThinLTO cache).
         $base = Join-Path $env:ZELIUM_ROOT 'helium-windows\build\src\out\Default\zelium-thinlto-base'
-        $checkThere = $finished -and $env:ZELIUM_THINLTO_SLOT -and $env:ZELIUM_THINLTO_MARK -eq 'true' -and
-          $env:ZELIUM_THINLTO_CHECK -eq 'true' -and (Test-Path -LiteralPath $base -PathType Leaf) -and
+        $restored = $env:ZELIUM_THINLTO_SLOT -and (Test-Path -LiteralPath $base -PathType Leaf) -and
           ((Get-Content -LiteralPath $base -TotalCount 1) -match '^restored [0-9a-f]{64}$')
+        if ($restored) { 'thinlto-restored=true' >> $env:GITHUB_OUTPUT }
+        $checkThere = $finished -and $restored -and $env:ZELIUM_THINLTO_MARK -eq 'true' -and
+          $env:ZELIUM_THINLTO_CHECK -eq 'true'
         if ($checkThere) { 'thinlto-check=true' >> $env:GITHUB_OUTPUT }
         # Packaging (signing, the installers, the upload) takes up to an hour on 2 cores.
         $packageHere = $finished -and -not $checkThere -and $env:ZELIUM_PACKAGE_HERE -eq 'true' -and $elapsed -lt $jobSeconds - 75 * 60
@@ -478,7 +480,8 @@ runs:
       if: >-
         steps.cache-start.outputs.mode == 'write' && inputs.arch == 'x64' &&
         inputs.profile == 'official' && steps.build.outputs.finished == 'true' &&
-        steps.cache-stop.outcome == 'success'
+        steps.cache-stop.outcome == 'success' &&
+        (steps.build.outputs.thinlto-restored != 'true' || steps.build.outputs.thinlto-check == 'true')
       continue-on-error: true
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}

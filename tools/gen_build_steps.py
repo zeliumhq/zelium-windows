@@ -98,7 +98,15 @@ on:
         default: ''
         type: string
       cold-link:
-        description: Skip restoring the link cache for releases and reproducibility builds
+        description: Skip restoring the link cache for reproducibility builds
+        required: true
+        type: boolean
+      release-build:
+        description: Apply the release checks before packaging
+        type: boolean
+        default: false
+      release-check:
+        description: Exercise the release path without access to code signing credentials
         required: true
         type: boolean
       thinlto-check:
@@ -157,16 +165,16 @@ PACKAGE = '''\
         id: package{condition}
         with:
           arch: ${{{{ inputs.arch }}}}
-          azure-tenant-id: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_TENANT_ID || '' }}}}
-          azure-client-id: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_ID || '' }}}}
-          azure-client-secret: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_SECRET || '' }}}}
-          azure-signing-endpoint: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ENDPOINT || '' }}}}
-          azure-signing-account: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ACCOUNT || '' }}}}
-          azure-signing-certificate-name: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_CERTIFICATE_NAME || '' }}}}
-          windows-pfx-base64: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_BASE64 || '' }}}}
-          windows-pfx-password: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_PASSWORD || '' }}}}
-          evs-account-name: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && vars.EVS_ACCOUNT_NAME || '' }}}}
-          evs-passwd: ${{{{ inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}}}
+          azure-tenant-id: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_TENANT_ID || '' }}}}
+          azure-client-id: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_ID || '' }}}}
+          azure-client-secret: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_SECRET || '' }}}}
+          azure-signing-endpoint: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ENDPOINT || '' }}}}
+          azure-signing-account: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ACCOUNT || '' }}}}
+          azure-signing-certificate-name: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_CERTIFICATE_NAME || '' }}}}
+          windows-pfx-base64: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_BASE64 || '' }}}}
+          windows-pfx-password: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_PASSWORD || '' }}}}
+          evs-account-name: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && vars.EVS_ACCOUNT_NAME || '' }}}}
+          evs-passwd: ${{{{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}}}
 '''
 
 
@@ -526,6 +534,11 @@ def tail_jobs(stages):
       - name: Check that the build is complete
         if: steps.stage.outputs.finished != 'true'
         run: throw 'The saved tree did not finish building'
+      - name: Require a successful comparison when a release used a cache selected for checking
+        if: >-
+          inputs.release-build && contains(needs.*.outputs.thinlto-check, 'true') &&
+          steps.stage.outputs.thinlto-verdict != 'identical'
+        run: throw 'The release link did not pass the ThinLTO comparison'
 '''
     text += PACKAGE.format(condition='')
     text += f'''

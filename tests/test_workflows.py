@@ -627,20 +627,39 @@ class ReproTest(unittest.TestCase):
         self.main_jobs = jobs(self.main.split('\njobs:\n', 1)[1])
         self.stage = steps((STAGE_DIR / 'action.yml').read_text())
 
-    def test_release_uses_fresh_link_and_requires_smoke(self):
-        self.assertIn('cold-link: ${{ inputs.do-release || inputs.repro }}', self.main_jobs['build'])
+    def test_release_can_restore_verified_objects_and_requires_smoke(self):
+        self.assertIn('cold-link: ${{ inputs.repro }}', self.main_jobs['build'])
         self.assertIn("COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}", BUILD_STEPS_YML.read_text())
         self.assertIn("env.COLD_LINK == 'false'", self.stage['Start the cache proxy'])
         self.assertIn('needs: [prepare, build, smoke]', self.main_jobs['publish'])
 
+    def test_release_comparison_blocks_packaging_until_it_passes(self):
+        package = jobs(BUILD_STEPS_YML.read_text().split('\njobs:\n', 1)[1])['package']
+        self.assertIn("inputs.release-build && contains(needs.*.outputs.thinlto-check, 'true')", package)
+        self.assertLess(package.index("steps.stage.outputs.thinlto-verdict != 'identical'"),
+                        package.index('uses: ./.github/actions/package'))
+        self.assertIn("steps.build.outputs.thinlto-restored != 'true' || steps.build.outputs.thinlto-check == 'true'",
+                      self.stage['Pack the ThinLTO cache'])
+
+    def test_release_check_has_no_publication_rights(self):
+        self.assertIn('release-build: ${{ inputs.do-release || inputs.release-check }}', self.main_jobs['build'])
+        self.assertIn('release-check: ${{ inputs.release-check }}', self.main_jobs['build'])
+        for name in ('publish', 'anchor'):
+            self.assertIn('inputs.do-release && !inputs.release-check', self.main_jobs[name])
+        check = self.main_jobs['check_packages']
+        self.assertIn('needs: [prepare, build, smoke]', check)
+        self.assertNotIn('contents: write', check)
+        self.assertIn('gh attestation verify', check)
+        self.assertIn('--deny-self-hosted-runners', check)
+
     def test_signing_credentials_are_for_release_packages_only(self):
         for line in BUILD_STEPS_YML.read_text().splitlines():
             if any(name in line for name in ('secrets.AZURE_', 'secrets.WINDOWS_PFX_', 'secrets.EVS_')):
-                self.assertIn("inputs.cold-link && inputs.repro-slot == '' && github.ref == 'refs/heads/main'", line)
+                self.assertIn("inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main'", line)
 
     def test_never_released(self):
         publish = self.main_jobs['publish']
-        self.assertIn('if: inputs.do-release && !inputs.repro\n', publish)
+        self.assertIn('if: inputs.do-release && !inputs.release-check && !inputs.repro\n', publish)
         check = [block for _, block in run_blocks(self.main_jobs['prepare'])
                  if 'A repro build is official x64' in block]
         self.assertEqual(len(check), 1)

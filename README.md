@@ -238,9 +238,14 @@ steps `ThinLTO cache check passed` and `ThinLTO cache check found differences` a
 counts.
 
 For publication the workflow requires a commit on zelium main and a standard GitHub-hosted
-runner on this repository's main. It links without restoring ThinLTO objects, even if a check
-was disabled. Verified compile hits remain available. A development build can restore the link
-cache but may replace it only after a successful comparison or a fresh link.
+runner on this repository's main. Official x64 releases can restore a verified ThinLTO archive
+for the same Helium revision and link configuration. A missing or incompatible archive means
+a fresh link. When a comparison is due, it must pass before packaging a release. Only a fresh
+link or a successful comparison can replace the cache. Other cache hits skip the archive upload.
+
+Use `release-check` with `do-release` off to exercise the same source, cache and smoke checks.
+It attests the unsigned installers and zips and verifies their provenance. It has no access to
+package signing credentials and creates no tag or release.
 
 ### Reproducible builds
 

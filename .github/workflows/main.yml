@@ -1,7 +1,7 @@
 name: Build Zelium for Windows
 run-name: >-
   Zelium ${{ inputs.zelium-ref }} for Windows (${{ inputs.arch }}, ${{ inputs.profile }}${{
-  inputs.repro && ', repro' || '' }})
+  inputs.repro && ', repro' || inputs.release-check && ', release check' || '' }})
 
 on:
   workflow_dispatch:
@@ -29,6 +29,10 @@ on:
         default: official
       do-release:
         description: Publish the packages when the build is done (official only)
+        type: boolean
+        default: false
+      release-check:
+        description: Check the release build and attest its packages without code signing, tagging or publishing
         type: boolean
         default: false
       release-to:
@@ -83,7 +87,8 @@ jobs:
         env:
           HAS_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN != '' }}
           PROFILE: ${{ inputs.profile }}
-          DO_RELEASE: ${{ inputs.do-release }}
+          DO_RELEASE: ${{ inputs.do-release || inputs.release-check }}
+          CONFLICT: ${{ inputs.do-release && inputs.release-check }}
           JOB_MINUTES: ${{ inputs.job-minutes }}
           REPRO: ${{ inputs.repro }}
           ARCH: ${{ inputs.arch }}
@@ -91,6 +96,10 @@ jobs:
         run: |
           if [ "$HAS_TOKEN" != true ]; then
             echo "::error::Set the secret ZELIUM_REPO_TOKEN to a token that can read zeliumhq/zelium"
+            exit 1
+          fi
+          if [ "$CONFLICT" = true ]; then
+            echo "::error::Choose either release-check or do-release"
             exit 1
           fi
           if [ "$DO_RELEASE" = true ] && [ "$PROFILE" != official ]; then
@@ -215,7 +224,7 @@ jobs:
         id: mode
         env:
           USE_CACHE: ${{ inputs.use-cache }}
-          RELEASE: ${{ inputs.do-release }}
+          RELEASE: ${{ inputs.do-release || inputs.release-check }}
           HAS_CACHE: >-
             ${{ secrets.ZELIUM_CACHE_ENDPOINT != '' && secrets.ZELIUM_CACHE_CA_CERT != '' &&
             secrets.ZELIUM_CACHE_CLIENT_CERT != '' && secrets.ZELIUM_CACHE_CLIENT_KEY != '' }}
@@ -468,7 +477,9 @@ jobs:
       proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
       proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
       warm-key: ${{ needs.prepare.outputs.warm-key }}
-      cold-link: ${{ inputs.do-release || inputs.repro }}
+      cold-link: ${{ inputs.repro }}
+      release-build: ${{ inputs.do-release || inputs.release-check }}
+      release-check: ${{ inputs.release-check }}
       thinlto-check: ${{ needs.cache.outputs.thinlto-check }}
       repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
 
@@ -489,6 +500,40 @@ jobs:
     with:
       arch: ${{ matrix.arch }}
 
+  # Exercise provenance on the actual unsigned packages without release credentials.
+  check_packages:
+    name: Verify release package provenance
+    needs: [prepare, build, smoke]
+    if: inputs.release-check && !inputs.do-release && !inputs.repro && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zelium-windows-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@v4
+        id: provenance
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
+      - name: Verify each installer and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          for file in dist/*.exe dist/*.zip; do
+            test -f "$file" && test ! -L "$file" || exit 1
+            gh attestation verify "$file" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/main.yml@$GITHUB_REF" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+
   # GitHub refuses GITHUB_TOKEN a new ref on a commit whose .github/workflows differ from main's,
   # unless a branch or another ref that is not a tag points at that commit already (checked
   # 2026-12-18). main's workflows may change during a build of many hours, so at the start, while
@@ -496,7 +541,7 @@ jobs:
   # tags it and deletes that ref. The refs of runs over 14 days old go here.
   anchor:
     name: Hold the commit for the release
-    if: inputs.do-release && !inputs.repro && inputs.release-to == 'zelium-windows'
+    if: inputs.do-release && !inputs.release-check && !inputs.repro && inputs.release-to == 'zelium-windows'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -538,7 +583,7 @@ jobs:
   publish:
     name: Publish
     needs: [prepare, build, smoke]
-    if: inputs.do-release && !inputs.repro
+    if: inputs.do-release && !inputs.release-check && !inputs.repro
     runs-on: ubuntu-latest
     permissions:
       contents: write
