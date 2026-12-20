@@ -22,10 +22,13 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     steps:
+      # No token left in the checkout's git config for the steps below, which run align.py and
+      # the new CI package's chain.py: only the push step gets one.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
           fetch-depth: 0
+          persist-credentials: false
 
       # The pinned one, for align.py's retries.
       - name: Load zelium's CI package
@@ -89,13 +92,10 @@ jobs:
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "commit=$main" >> "$GITHUB_OUTPUT"
 
-      # Needs "Allow GitHub Actions to create and approve pull requests" in the repository's
-      # Actions settings. A pull request opened with GITHUB_TOKEN starts no workflows, so run
-      # Lint on its branch by hand (or close and reopen it).
-      - name: Open a pull request
+      - name: Commit the change
+        id: commit
         if: steps.bump.outputs.changed == 'true' || steps.ci.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
           HELIUM: ${{ steps.bump.outputs.changed == 'true' && steps.bump.outputs.commit || '' }}
           ZELIUM: ${{ steps.ci.outputs.changed == 'true' && steps.ci.outputs.commit || '' }}
         run: |
@@ -111,14 +111,42 @@ jobs:
             parts+=("zelium-${ZELIUM:0:12}")
           fi
           branch="bump/$(IFS=-; echo "${parts[*]}")"
+          # A public repository: listing its branches takes no token.
           if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
             echo "$branch already exists"
             exit 0
           fi
           title="Move ${subjects[0]}${subjects[1]:+ and ${subjects[1]}}"
+          printf '%s\n\n' "${body[@]}" > "$RUNNER_TEMP/pull-request.md"
           git config user.name 'github-actions[bot]'
           git config user.email '41898099+github-actions[bot]@users.noreply.github.com'
           git switch -c "$branch"
           git commit -m "$title"
-          git push origin "$branch"
-          gh pr create --head "$branch" --title "$title" --body "$(printf '%s\n\n' "${body[@]}")"
+          {
+            echo "branch=$branch"
+            echo "title=$title"
+          } >> "$GITHUB_OUTPUT"
+
+      # The job's token, for this push alone: as an HTTP header of this one git command, never in
+      # the checkout's config.
+      - name: Push the branch
+        if: steps.commit.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.commit.outputs.branch }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push origin "HEAD:refs/heads/$BRANCH"
+
+      # Needs "Allow GitHub Actions to create and approve pull requests" in the repository's
+      # Actions settings. A pull request opened with GITHUB_TOKEN starts no workflows, so run
+      # Lint on its branch by hand (or close and reopen it).
+      - name: Open a pull request
+        if: steps.commit.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.commit.outputs.branch }}
+          TITLE: ${{ steps.commit.outputs.title }}
+        run: gh pr create --head "$BRANCH" --title "$TITLE" --body-file "$RUNNER_TEMP/pull-request.md"

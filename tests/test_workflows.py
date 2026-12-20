@@ -150,7 +150,11 @@ class RunnerTest(unittest.TestCase):
                 self.assertNotIn('HOSTED_RUNNERS', path.read_text())
                 self.assertNotIn('job-minutes', path.read_text().split('\njobs:\n', 1)[0])
         runs_on = set(re.findall(r'^    runs-on: (.*)$', build_steps, re.MULTILINE))
-        self.assertEqual(runs_on, {'${{ inputs.runs-on }}', 'ubuntu-latest'})
+        self.assertEqual(runs_on, {'${{ inputs.runs-on }}', 'ubuntu-latest', 'windows-2025'})
+        # The signing jobs, which run no build code, on a standard image of their own.
+        self.assertEqual(sorted(name for name, job in jobs(build_steps).items()
+                                if '    runs-on: windows-2025\n' in job),
+                         ['sign', 'sign-installers'])
         self.assertEqual(self.main.count('      runs-on: ${{ inputs.runner }}\n'), 2)
 
     def test_runner_must_be_one_label(self):
@@ -269,11 +273,17 @@ class ChainTest(unittest.TestCase):
     """build-steps.yml is the chain of the pinned CI package, and the actions keep its contract"""
 
     STAGE_INPUTS = {'arch', 'profile', 'tree-sha256', 'save-tree', 'job-minutes',
-                    'manifest-artifact', 'cache', 'cache-endpoint', 'cache-ca-cert',
-                    'cache-client-cert', 'cache-client-key', 'cache-warm-key', 'thinlto-check',
-                    'repro-slot', 'package-allowed'}
+                    'manifest-artifact', 'cache', 'cache-slot', 'cache-min-epoch',
+                    'cache-endpoint', 'cache-ca-cert', 'cache-client-cert', 'cache-client-key',
+                    'cache-warm-key', 'thinlto-check', 'thinlto-base-in', 'repro-slot',
+                    'package-allowed'}
     STAGE_OUTPUTS = {'finished', 'package-here', 'tree-sha256', 'manifest-sha256',
-                     'thinlto-check', 'thinlto-sha256', 'thinlto-base', 'thinlto-verdict'}
+                     'thinlto-check', 'thinlto-sha256', 'thinlto-base', 'thinlto-base-out',
+                     'thinlto-verdict'}
+    SIGNING_INPUTS = {'azure-tenant-id', 'azure-client-id', 'azure-client-secret',
+                      'azure-signing-endpoint', 'azure-signing-account',
+                      'azure-signing-certificate-name', 'windows-pfx-base64',
+                      'windows-pfx-password', 'evs-account-name', 'evs-passwd'}
 
     @staticmethod
     def names(text, section):
@@ -300,9 +310,26 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(self.names(text, 'inputs'), self.STAGE_INPUTS)
         self.assertEqual(self.names(text, 'outputs'), self.STAGE_OUTPUTS)
         package = (ACTIONS / 'package' / 'action.yml').read_text()
-        self.assertEqual(self.names(package, 'outputs'), {'packages-sha256'})
+        self.assertEqual(self.names(package, 'inputs'), {'arch', 'prepare-signing'})
+        self.assertEqual(self.names(package, 'outputs'), {'packages-sha256', 'unsigned-pe-sha256'})
         prepare = (ACTIONS / 'prepare-environment' / 'action.yml').read_text()
         self.assertEqual(self.names(prepare, 'inputs'), {'zelium-sha'})
+
+    def test_signing_action_contracts(self):
+        """sign gets what and where, and the credentials; repack and package get none of them"""
+        sign = (ACTIONS / 'sign' / 'action.yml').read_text()
+        self.assertEqual(self.names(sign, 'inputs'),
+                         {'what', 'input', 'output'} | self.SIGNING_INPUTS)
+        self.assertNotIn('\noutputs:\n', sign)
+        repack = (ACTIONS / 'repack' / 'action.yml').read_text()
+        self.assertEqual(self.names(repack, 'inputs'), {'arch', 'signed-pe', 'tree-sha256'})
+        self.assertEqual(self.names(repack, 'outputs'), {'repacked-sha256'})
+        for name in ('package', 'repack', 'stage', 'prepare-environment'):
+            text = (ACTIONS / name / 'action.yml').read_text()
+            with self.subTest(action=name):
+                for word in ('azure-', 'windows-pfx', 'evs-', 'AZURE_', 'WINDOWS_PFX', 'EVS_',
+                             'signtool', 'secrets.'):
+                    self.assertNotIn(word, text)
 
     def test_forwarded_outputs(self):
         """The stage forwards what build.py reports (zelium_windows/ci.py), none of the names that
@@ -315,6 +342,8 @@ class ChainTest(unittest.TestCase):
         sys.path.insert(0, str(CI_DIR))
         from zelium_ci import cache  # pylint: disable=import-outside-toplevel
         self.assertFalse(set(names) & set(cache.OUTPUTS))
+        # Names `cache run` refuses to forward: what the link started from is its own finding.
+        self.assertFalse(set(names) & cache.RESERVED_OUTPUTS)
         self.assertFalse(set(names) & {'thinlto-base', 'thinlto-check', 'thinlto-publish',
                                        'thinlto-reset', 'thinlto-archive-sha256',
                                        'thinlto-reason'})
@@ -347,7 +376,7 @@ class StageActionTest(unittest.TestCase):
                         pack.index('7z a -tzip tree.zip src'))
         self.assertIn('-mtc=on', pack)
         unpack = self.steps['Unpack the tree']
-        self.assertLess(unpack.index('7z x tree.zip'),
+        self.assertLess(unpack.index('python -m zelium_windows.tree unpack tree.zip --jobs 4'),
                         unpack.index('python -m zelium_windows.tree check src'))
         self.assertIn('PYTHONPATH: ${{ env.ZELIUM_ROOT }}', unpack)
 
@@ -383,8 +412,8 @@ class StageActionTest(unittest.TestCase):
         build = self.steps['Build']
         self.assertIn("CACHE_MODE: ${{ inputs.repro-slot != '' && inputs.cache != 'off' && 'read' || "
                       "inputs.cache }}", build)
-        self.assertIn("CACHE_SLOT: ${{ inputs.repro-slot || format('win-{0}-{1}', inputs.arch, "
-                      "inputs.profile) }}", build)
+        self.assertIn("CACHE_SLOT: >-\n          ${{ inputs.repro-slot || inputs.cache-slot || "
+                      "format('win-{0}-{1}', inputs.arch,\n          inputs.profile) }}", build)
         thinlto_slot = build.split('ZELIUM_THINLTO_SLOT: >-\n', 1)[1].split('\n        ZELIUM_', 1)[0]
         self.assertIn("inputs.repro-slot == ''", thinlto_slot)
         self.assertIn("inputs.arch == 'x64' && inputs.profile == 'official'", thinlto_slot)
@@ -427,6 +456,43 @@ class StageActionTest(unittest.TestCase):
         self.assertIn("inputs.package-allowed == 'true'", package_here)
         self.assertIn("steps.build.outputs.package-here == 'true'", package_here)
 
+    def test_cache_run_takes_the_epoch_the_revoked_list_and_the_base(self):
+        build = self.steps['Build']
+        self.assertIn('CACHE_MIN_EPOCH: ${{ inputs.cache-min-epoch }}', build)
+        self.assertIn('THINLTO_BASE_IN: ${{ inputs.thinlto-base-in }}', build)
+        self.assertIn("'--revoked-file', (Join-Path $env:ZELIUM_CI 'revoked.txt')", build)
+        self.assertIn("if ($env:CACHE_MIN_EPOCH) { $run += @('--min-epoch', $env:CACHE_MIN_EPOCH) }",
+                      build)
+        self.assertIn("if ($env:THINLTO_BASE_IN) { $run += @('--thinlto-base-in', "
+                      "$env:THINLTO_BASE_IN) }", build)
+        self.assertEqual(output_value(self.text, 'thinlto-base-out'), 'steps.build.outputs.thinlto-base')
+        self.assertNotIn('thinlto-link-base', self.text)
+
+    def test_proxy_built_while_the_tree_downloads(self):
+        names = ('Set up Go', 'Start building reapi-trust-proxy', 'Download the tree', 'Build')
+        self.assertEqual([self.order.index(name) for name in names],
+                         sorted(self.order.index(name) for name in names))
+        start = self.steps['Start building reapi-trust-proxy']
+        self.assertIn('continue-on-error: true', start)
+        self.assertIn("'proxy', 'build'", start)
+        self.assertNotIn('inputs.cache-client-key', start)
+        build = self.steps['Build']
+        # Only a copy of the digest proxy build printed, which cache run checks, and otherwise
+        # cache run builds it.
+        self.assertIn("$run += @('--proxy', $binary, '--proxy-sha256', $sha)", build)
+        self.assertIn("-match '^[0-9a-f]{64}$'", build)
+        self.assertIn('cache run builds it', build)
+
+    def test_sdk_ready_before_the_build(self):
+        names = ('Unpack the tree', 'Wait for the Windows SDK', 'Build')
+        self.assertEqual([self.order.index(name) for name in names],
+                         sorted(self.order.index(name) for name in names))
+        wait = self.steps['Wait for the Windows SDK']
+        self.assertIn("'..\\prepare-environment\\windows-sdk.ps1'", wait)
+        self.assertIn("$arguments = @('wait')", wait)
+        self.assertIn("if ($env:ZELIUM_ARCH -eq 'arm64') { $arguments += '-Arm64' }", wait)
+        self.assertNotIn('continue-on-error', wait)
+
     def test_build_leaves_time_to_pack(self):
         build = (ROOT_DIR / 'build.py').read_text()
         self.assertIn("(int(os.environ.get('ZELIUM_JOB_MINUTES') or 360) - 45) * 60", build)
@@ -445,6 +511,10 @@ class UploadIsLastTest(unittest.TestCase):
         (STAGE_DIR, 'tree-sha256', 'Upload the tree', 'Upload the tree again', 'tree-hash'),
         (ACTIONS / 'package', 'packages-sha256', 'Upload the packages',
          'Upload the packages again', 'hash'),
+        (ACTIONS / 'package', 'unsigned-pe-sha256', 'Upload the packages',
+         'Upload the packages again', 'hash'),
+        (ACTIONS / 'repack', 'repacked-sha256', 'Upload the packages',
+         'Upload the packages again', 'hash'),
     )
 
     # The two uploads' outcomes (the runner's steps.<id>.outcome) and whether there is an output
@@ -457,8 +527,8 @@ class UploadIsLastTest(unittest.TestCase):
     )
 
     def test_upload_is_the_last_step(self):
-        for action, _, upload, retry, _ in self.UPLOADS:
-            with self.subTest(action=action.name):
+        for action, output, upload, retry, _ in self.UPLOADS:
+            with self.subTest(action=action.name, output=output):
                 found = steps((action / 'action.yml').read_text())
                 order = list(found)
                 self.assertEqual(order[-1], retry)
@@ -487,7 +557,7 @@ class UploadIsLastTest(unittest.TestCase):
                                  expression)
             terms = [re.fullmatch(r"steps\.([a-z-]+)\.outcome == '([a-z]+)'", term)
                      for term in match[1].split(' || ')] if match else []
-            with self.subTest(action=action.name):
+            with self.subTest(action=action.name, output=output):
                 self.assertIsNotNone(match, f'{output}: {expression!r}')
                 self.assertEqual(match[2], hashed)
                 # A failed first try's conclusion is success (continue-on-error).
@@ -585,11 +655,16 @@ class SecretsTest(unittest.TestCase):
         self.assertIn('ref: ${{ needs.prepare.outputs.zelium-sha }}', check)
         self.assertIn('check_patches.py --helium helium-windows/helium-chromium', check)
         self.assertNotIn('ln -s', check)
-        for name in ('build-x64', 'build-arm64', 'repro-shards'):
+        # The builds start beside it (their cache credentials are the cache job's decision);
+        # nothing is attested or released unless it passed.
+        for name in ('repro-shards', 'check_packages', 'publish'):
             with self.subTest(job=name):
                 self.assertIn('check', re.search(r'needs: \[(.*)\]', self.main_jobs[name])[1].split(', '))
-        for name in ('build-x64', 'build-arm64'):
+        for name in ('check_packages', 'publish'):
             self.assertIn("needs.check.result == 'success'", self.main_jobs[name])
+        for name in ('build-x64', 'build-arm64'):
+            with self.subTest(job=name):
+                self.assertNotIn('check', re.search(r'needs: \[(.*)\]', self.main_jobs[name])[1].split(', '))
 
     def test_cache_credentials_only_with_the_cache(self):
         for name in ('build-x64', 'repro-shards'):
@@ -622,9 +697,24 @@ class SecretsTest(unittest.TestCase):
         passed = re.findall(r'^      ([A-Z0-9_]+): \$\{\{',
                             self.main_jobs['build-x64'].split('    with:\n', 1)[0], re.MULTILINE)
         self.assertEqual(sorted(declared), sorted(passed))
-        for line in self.build_steps.splitlines():
-            if any(name in line for name in ('secrets.AZURE_', 'secrets.WINDOWS_PFX_', 'secrets.EVS_')):
-                self.assertIn("${{ env.SIGNING == 'true' && secrets.", line)
+        # In build-steps.yml, only the jobs in the environment release that run no build code.
+        signing = re.compile(r'(secrets|vars)\.(AZURE_|WINDOWS_PFX_|EVS_)')
+        holders = {name: job for name, job in jobs(self.build_steps).items() if signing.search(job)}
+        self.assertEqual(sorted(holders), ['sign', 'sign-installers'])
+        for name, job in holders.items():
+            with self.subTest(job=name):
+                self.assertIn('    environment: release\n', job)
+                self.assertIn('    runs-on: windows-2025\n', job)
+                self.assertIn('    permissions:\n      contents: read\n', job)
+                for action in ('stage', 'package', 'repack', 'prepare-environment'):
+                    self.assertNotIn(f'uses: ./.github/actions/{action}', job)
+                self.assertNotIn('submodules:', job)
+                self.assertNotIn('zelium-tree', job)
+                self.assertNotIn('build.py', job)
+                self.assertLess(job.index('artifact verify-set'), job.index('uses: ./.github/actions/sign'))
+        self.assertNotIn('EVS_', holders['sign-installers'])
+        self.assertNotIn('secrets.', self.build_steps.split('\njobs:\n', 1)[1].split('\n  sign:\n', 1)[0]
+                         .replace('secrets.ZELIUM_CACHE_', ''))
         self.assertIn("SIGNING: ${{ inputs.release-build && !inputs.release-check && "
                       "inputs.repro-slot == '' && github.ref == 'refs/heads/main' }}",
                       self.build_steps)
@@ -765,8 +855,8 @@ class PythonPackagesTest(unittest.TestCase):
 
     FILES = {
         ACTIONS / 'prepare-environment' / 'requirements.txt': ('requests', 'pillow'),
-        ACTIONS / 'package' / 'requirements.txt': ('pywin32',),
-        ACTIONS / 'package' / 'requirements-evs.txt': ('pywin32', 'castlabs-evs'),
+        ACTIONS / 'repack' / 'requirements-pywin32.txt': ('pywin32',),
+        ACTIONS / 'sign' / 'requirements-evs.txt': ('pywin32', 'castlabs-evs'),
     }
 
     def test_pinned_with_hashes(self):
@@ -791,9 +881,18 @@ class PythonPackagesTest(unittest.TestCase):
 
     def test_installed_from_them(self):
         install = '--require-hashes --only-binary :all: -r $requirements'
-        package = steps((ACTIONS / 'package' / 'action.yml').read_text())['Install Python packages']
-        self.assertIn(install, package)
-        self.assertIn("'requirements-evs.txt' } else { 'requirements.txt' }", package)
+        repack = steps((ACTIONS / 'repack' / 'action.yml').read_text())['Install Python packages']
+        self.assertIn(install, repack)
+        self.assertIn("'requirements-pywin32.txt'", repack)
+        sign = (ACTIONS / 'sign' / 'action.yml').read_text()
+        evs = steps(sign)["Install castLabs' VMP signing client"]
+        self.assertIn(install, evs)
+        self.assertIn("'requirements-evs.txt'", evs)
+        self.assertEqual(condition(evs), "inputs.what == 'binaries' && inputs.evs-passwd != ''")
+        self.assertIn("python-version: '3.12'", steps(sign)['Set up Python 3.12'])
+        self.assertLess(list(steps(sign)).index('Set up Python 3.12'),
+                        list(steps(sign)).index("Install castLabs' VMP signing client"))
+        self.assertNotIn('pip install', (ACTIONS / 'package' / 'action.yml').read_text())
         prepare = (ACTIONS / 'prepare-environment' / 'action.yml').read_text()
         self.assertIn(install, steps(prepare)['Install Python packages'])
         self.assertIn("python-version: '3.12'", steps(prepare)['Set up Python 3.12'])
@@ -841,7 +940,8 @@ class WarmUpTest(unittest.TestCase):
         text = (WORKFLOWS / 'warm-helium-cache.yml').read_text()
         self.assertIn('if [ "$GITHUB_REF" != refs/heads/main ]; then', text)
         self.assertNotIn('\n  cache:\n', text)
-        self.assertIn('slot check win-x64-official --warm-key "$key"', text)
+        self.assertIn('slot check "$slot" --warm-key "$key"', text)
+        self.assertIn('slot: ${{ needs.check.outputs.slot }}', text)
 
 
 class ReleaseTest(unittest.TestCase):
@@ -864,7 +964,9 @@ class ReleaseTest(unittest.TestCase):
 
     def test_check_packages(self):
         check = self.main_jobs['check_packages']
-        self.assertIn('needs: [prepare, build-x64, build-arm64, smoke]', check)
+        self.assertIn('needs: [prepare, check, build-x64, build-arm64]', check)
+        # Outside the environment release: a release check never waits for it.
+        self.assertNotIn('environment:', check)
         self.assertIn('(inputs.release-check || inputs.do-release)', check)
         self.assertIn("!inputs.repro && github.ref == 'refs/heads/main'", check)
         self.assertNotIn('contents: write', check)
@@ -916,13 +1018,33 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('release anchor create', self.main_jobs['anchor'])
 
     def test_never_released_without_the_smoke_test(self):
+        """build-steps.yml runs smoke.yml (smoke: true) and fails with it; check_packages and
+        publish need both builds to have succeeded"""
+        self.assertNotIn('\n  smoke:\n', self.main)
+        self.assertNotIn('uses: ./.github/workflows/smoke.yml', self.main)
+        for name in ('build-x64', 'build-arm64'):
+            with self.subTest(job=name):
+                self.assertIn('      smoke: ${{ !inputs.repro }}\n', self.main_jobs[name])
+        text = BUILD_STEPS_YML.read_text()
+        smoke = jobs(text)['smoke']
+        self.assertIn('uses: ./.github/workflows/smoke.yml', smoke)
+        self.assertIn('inputs.smoke', smoke)
         publish = self.main_jobs['publish']
-        self.assertIn('needs: [prepare, build-x64, build-arm64, smoke, check_packages]', publish)
+        self.assertIn('needs: [prepare, check, build-x64, build-arm64, check_packages]', publish)
         self.assertIn('inputs.do-release && !inputs.release-check && !inputs.repro', publish)
         self.assertIn('!cancelled() && !failure()', publish)
-        for term in ("needs.prepare.result == 'success'", "needs.smoke.result == 'success'",
-                     "needs.build-x64.result == 'success'", "needs.build-arm64.result == 'success'"):
-            self.assertIn(term, ' '.join(publish.split()))
+        for job in (publish, self.main_jobs['check_packages']):
+            for term in ("needs.prepare.result == 'success'", "needs.check.result == 'success'",
+                         "needs.build-x64.result == 'success'", "needs.build-arm64.result == 'success'"):
+                self.assertIn(term, ' '.join(job.split()))
+        self.assertIn("needs.check_packages.result == 'success'", publish)
+
+    def test_publish_in_the_environment_release(self):
+        self.assertIn('    environment: release\n', self.main_jobs['publish'])
+        for name, job in self.main_jobs.items():
+            if name != 'publish':
+                with self.subTest(job=name):
+                    self.assertNotIn('environment:', job)
 
     @unittest.skipUnless(has_ci_package(), 'no zelium CI package (ZELIUM_CI or the submodule)')
     def test_only_the_reported_packages_pass(self):
@@ -1042,6 +1164,122 @@ class BumpTest(unittest.TestCase):
         self.assertIn('diff --quiet "$pin" "$main" -- ci tools/reapi-trust-proxy', script)
         self.assertNotIn('.github/workflows/build-steps.yml\n          git add', script)
         self.assertNotIn('git add .github', bump)
+
+    def test_token_only_where_it_pushes(self):
+        bump = (WORKFLOWS / 'bump.yml').read_text()
+        self.assertEqual(bump.count('actions/checkout@'), bump.count('persist-credentials: false'))
+        found = steps(jobs(bump)['bump'], indent=6)
+        for name, step in found.items():
+            step = '\n'.join(line for line in step.splitlines() if not line.lstrip().startswith('#'))
+            with self.subTest(step=name):
+                if name in ('Push the branch', 'Open a pull request'):
+                    self.assertIn('GH_TOKEN: ${{ github.token }}', step)
+                else:
+                    self.assertNotIn('token', step.replace('takes no token', ''))
+                if name == 'Push the branch':
+                    self.assertIn('push origin "HEAD:refs/heads/$BRANCH"', step)
+                    self.assertIn('echo "::add-mask::$auth"', step)
+                else:
+                    self.assertNotIn('git push', step)
+                    self.assertNotIn(' push origin', step)
+        self.assertNotIn('git config http', bump)
+        self.assertNotIn('gh auth setup-git', bump)
+
+
+class WindowsSdkTest(unittest.TestCase):
+    """The Windows SDK: only the build's features, installed while the job does other work"""
+
+    def setUp(self):
+        self.script = (ACTIONS / 'prepare-environment' / 'windows-sdk.ps1').read_text()
+
+    def test_only_the_features_the_build_uses(self):
+        features = re.search(r'\n\$FEATURES = @\(\n((?:  .*\n)+)\)\n', self.script)
+        self.assertEqual([line.strip().strip("'") for line in features[1].splitlines()],
+                         ['OptionId.SigningTools', 'OptionId.UWPManaged', 'OptionId.UWPCPP',
+                          'OptionId.DesktopCPPx86', 'OptionId.DesktopCPPx64',
+                          'OptionId.WindowsDesktopDebuggers'])
+        self.assertIn("$ARM64_FEATURES = @('OptionId.DesktopCPParm64')", self.script)
+        # All of them only when a file the build needs is missing.
+        self.assertIn("$features = if ($Full) { @('+') } elseif ($Arm64) { $ARM64_FEATURES } "
+                      'else { $FEATURES }', self.script)
+        self.assertEqual(self.script.count("@('+')"), 1)
+
+    def test_checks_the_files_the_build_needs(self):
+        for path in ('"Include\\$version\\um\\Windows.h"', "'Debuggers\\x64\\dbghelp.dll'",
+                     '"bin\\$version\\x64\\rc.exe"', '"Lib\\$version\\ucrt\\x64\\ucrt.lib"'):
+            with self.subTest(path=path):
+                self.assertIn(path, self.script.split('$REQUIRED = @(', 1)[1].split(')', 1)[0])
+        self.assertIn("$version = '10.0.28000.0'", self.script)
+
+    def test_started_by_prepare_environment_and_awaited(self):
+        prepare = (ACTIONS / 'prepare-environment' / 'action.yml').read_text()
+        self.assertIn("(Join-Path $env:GITHUB_ACTION_PATH 'windows-sdk.ps1') start", prepare)
+        self.assertNotIn('windows-sdk.ps1 wait', ''.join(block for _, block in run_blocks(prepare)))
+        self.assertIn("'start' {", self.script)
+        self.assertIn('Start-Process', self.script.split("'start' {", 1)[1].split("\n  '", 1)[0])
+        shard = jobs(SHARD_YML.read_text())['compile']
+        shard_steps = steps(shard, indent=6)
+        order = list(shard_steps)
+        self.assertIn('windows-sdk.ps1 wait', shard_steps['Wait for the Windows SDK'])
+        compile_step = next(name for name in order if name.startswith('Compile shard'))
+        self.assertIn("'cache', 'run'", shard_steps[compile_step])
+        self.assertEqual(order.index('Wait for the Windows SDK') + 1, order.index(compile_step))
+
+    def test_parses(self):
+        pwsh = shutil.which('pwsh')
+        if not pwsh:
+            self.skipTest('no pwsh')
+        files = sorted(GITHUB_DIR.rglob('*.ps1'))
+        script = ''.join(
+            f"$e = $null; [void][Management.Automation.Language.Parser]::ParseFile('{path}', "
+            f"[ref]$null, [ref]$e); if ($e) {{ $e | ForEach-Object {{ Write-Output \"{path}: $_\" }} }}\n"
+            for path in files)
+        result = subprocess.run([pwsh, '-NoProfile', '-NonInteractive', '-Command', script],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+
+
+class EpochTest(unittest.TestCase):
+    """Slots carry the cache's epoch (_e<N>) when the variable ZELIUM_CACHE_MIN_EPOCH sets one,
+    as build-steps.yml's ZELIUM_CACHE_SLOT does"""
+
+    def check(self, script, variable, base='base'):
+        for epoch, suffix in (('', ''), ('0', ''), ('7', '_e7'), ('12', '_e12')):
+            with self.subTest(epoch=epoch):
+                result = bash_script(f'{variable}=base\n{script}\necho "${variable}"',
+                                     {'PATH': os.environ['PATH'], 'EPOCH': epoch})
+                self.assertEqual((result.returncode, result.stdout.strip().splitlines()[-1]),
+                                 (0, base + suffix), result.stderr)
+        result = bash_script(f'{variable}=base\n{script}', {'PATH': os.environ['PATH'],
+                                                            'EPOCH': '1; true'})
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_warm_up_slot(self):
+        text = (WORKFLOWS / 'warm-helium-cache.yml').read_text()
+        self.assertIn('EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH }}', text)
+        script = text.split('if ! [[ "$EPOCH" =~ ^[0-9]*$ ]]; then', 1)[1].split('fi\n', 2)
+        self.check('if ! [[ "$EPOCH" =~ ^[0-9]*$ ]]; then' + script[0] + 'fi\n' + script[1] + 'fi\n',
+                   'slot', 'win-x64-official')
+
+    def test_repro_slot(self):
+        text = MAIN_YML.read_text()
+        self.assertIn('EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH }}', text)
+        script = text.split('if ! [[ "$EPOCH" =~ ^[0-9]*$ ]]; then', 1)[1].split('fi\n', 2)
+        self.check('if ! [[ "$EPOCH" =~ ^[0-9]*$ ]]; then' + script[0] + 'fi\n' + script[1] + 'fi\n',
+                   'repro_slot')
+
+    def test_chain_slot(self):
+        text = BUILD_STEPS_YML.read_text()
+        self.assertIn("ZELIUM_CACHE_MIN_EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH || '0' }}", text)
+        self.assertIn('cache-min-epoch: ${{ env.ZELIUM_CACHE_MIN_EPOCH }}', text)
+
+    def test_shards_require_it(self):
+        shard = SHARD_YML.read_text()
+        self.assertIn("ZELIUM_CACHE_MIN_EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH || '0' }}", shard)
+        compile_ = jobs(shard)['compile']
+        self.assertIn("'--min-epoch', $env:ZELIUM_CACHE_MIN_EPOCH,", compile_)
+        self.assertIn("'--revoked-file', (Join-Path $env:ZELIUM_CI 'revoked.txt')", compile_)
+        self.assertIn('    environment: cache-write\n', jobs(shard)['publish'])
 
 
 if __name__ == '__main__':

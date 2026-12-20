@@ -5,27 +5,29 @@
 # Based on helium-windows' scripts/installer.py and signing.py (GPL-3.0, The Helium Authors).
 """Zelium's release packages: an NSIS installer, the mini installer and a portable zip.
 
-Without signing credentials the packages are made straight from the build outputs. With them,
-helium-windows' staging is used: the binaries are copied out, signed once per distinct file,
-the installer payload is rebuilt from the signed copies, every package is checked to hold exactly
-the signed files, and the installers are signed last.
+No job that runs this code signs anything or has a signing credential (see zeliumhq/zelium's
+ci/zelium_ci/chain.py). A build that is not a signed release is packaged straight from the build
+outputs (package()). A signed release goes through three jobs of build-steps.yml:
 
-Signing is chosen by what the environment has:
-  - Azure Artifact Signing: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
-    AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_CERTIFICATE_NAME and
-    AZURE_SIGNING_DLIB (path to Azure.CodeSigning.Dlib.dll), as helium-windows signs.
-  - A PFX certificate: WINDOWS_PFX_PATH and WINDOWS_PFX_PASSWORD.
-  - Neither: unsigned packages. Some but not all of the Azure values is an error.
-EVS_PASSWD (with EVS_ACCOUNT_NAME) adds castlabs' VMP signature for Widevine, as Helium does.
+  - prepare_signing() (the package job) stages the build as helium-windows does and sets each
+    distinct binary aside, as <its SHA-256>/<its name>, for the sign job;
+  - the sign job (.github/actions/sign) signs them, and adds castLabs' VMP signatures of
+    chrome.exe and chrome.dll under vmp/;
+  - repack() (the repack job) stages the same tree again, puts each signed binary in the place of
+    the unsigned one of that digest and name, rebuilds the installer payload from them with full
+    compression, and checks every package to hold exactly the signed files; the sign-installers
+    job signs the installers last.
+
+fast_archive_compression (a signed release's GN args, see profiles.py) makes the build's own
+installer archive with 7-Zip's fastest setting, which only repack() replaces: package() refuses a
+build that has it.
 """
 
 import hashlib
-import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import filescfg  # helium-chromium/utils
@@ -34,7 +36,7 @@ import helium_version  # helium-chromium/utils
 from scripts import SOURCE_TREE, release  # helium-windows
 from scripts.installer import VMP_SIGNATURES, get_target_cpu, portable_files  # helium-windows
 
-from zelium_ci import retry
+from zelium_ci import gn_args
 
 from . import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR
 
@@ -48,8 +50,10 @@ _ICON = SOURCE_TREE / 'chrome' / 'app' / 'theme' / 'chromium' / 'win' / 'chromiu
 _WIZARD_DIR = _ICON.parent
 _WIZARD_SCALES = (100, 125, 150, 175, 200, 225, 250, 300)
 _INSTALL_MODES = SOURCE_TREE / 'chrome' / 'install_static' / 'chromium_install_modes.h'
-_AZURE_ENV = ('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT',
-              'AZURE_SIGNING_ACCOUNT', 'AZURE_SIGNING_CERTIFICATE_NAME')
+# The sign job's layout (.github/actions/sign/sign.py): <SHA-256 of the unsigned file>/<its name>,
+# and the VMP signatures under vmp/.
+_DIGEST = re.compile(r'[0-9a-f]{64}')
+VMP_DIR = 'vmp'
 
 
 def helium_version_string():
@@ -76,12 +80,6 @@ def install_subdir():
             raise ValueError(f'{constant} not found in {_INSTALL_MODES}')
         names.append(match[1])
     return '\\'.join(name for name in names if name)
-
-
-def _run_online(command, what):
-    """Runs a command that uses a service on the network, again when it fails"""
-    retry.call(lambda: subprocess.run(command, check=True), what,
-               errors=(subprocess.CalledProcessError,))
 
 
 def _seven_zip():
@@ -138,120 +136,107 @@ def create_packages(build_outputs, output_dir, *, installer_inputs=None):
     return installer, mini_installer, portable
 
 
-class Signer:
-    """Authenticode signing with signtool, through Azure Artifact Signing or a PFX file"""
-
-    def __init__(self, mode, signtool):
-        self.mode = mode
-        self.signtool = signtool
-        self.timestamp = os.environ.get('WINDOWS_TIMESTAMP_URL') or (
-            'http://timestamp.acs.microsoft.com' if mode == 'azure' else
-            'http://timestamp.digicert.com')
-        self.metadata = None
-
-    @classmethod
-    def from_env(cls):
-        """A signer for the credentials in the environment, or None for unsigned packages"""
-        azure = [name for name in _AZURE_ENV if os.environ.get(name)]
-        if azure and len(azure) != len(_AZURE_ENV):
-            missing = sorted(set(_AZURE_ENV) - set(azure))
-            raise ValueError('Azure Artifact Signing is half configured, missing: ' +
-                             ', '.join(missing))
-        if azure:
-            dlib = os.environ.get('AZURE_SIGNING_DLIB')
-            if not dlib or not Path(dlib).is_file():
-                raise ValueError(f'AZURE_SIGNING_DLIB is not a file: {dlib!r}')
-            return cls('azure', find_signtool())
-        if os.environ.get('WINDOWS_PFX_PATH'):
-            if not Path(os.environ['WINDOWS_PFX_PATH']).is_file():
-                raise ValueError('WINDOWS_PFX_PATH is not a file')
-            return cls('pfx', find_signtool())
-        return None
-
-    def _credentials(self, work):
-        if self.mode == 'pfx':
-            return ['/f', os.environ['WINDOWS_PFX_PATH'], '/p',
-                    os.environ.get('WINDOWS_PFX_PASSWORD', '')]
-        if not self.metadata:
-            self.metadata = work / 'metadata.json'
-            self.metadata.write_text(json.dumps({
-                'Endpoint': os.environ['AZURE_SIGNING_ENDPOINT'],
-                'CodeSigningAccountName': os.environ['AZURE_SIGNING_ACCOUNT'],
-                'CertificateProfileName': os.environ['AZURE_SIGNING_CERTIFICATE_NAME'],
-                # Only EnvironmentCredential, never a runner's cached login.
-                'ExcludeCredentials': [
-                    'ManagedIdentityCredential', 'WorkloadIdentityCredential',
-                    'SharedTokenCacheCredential', 'VisualStudioCredential',
-                    'VisualStudioCodeCredential', 'AzureCliCredential',
-                    'AzurePowerShellCredential', 'AzureDeveloperCliCredential',
-                    'InteractiveBrowserCredential'
-                ],
-            }), encoding='utf-8')
-        return ['/dlib', os.environ['AZURE_SIGNING_DLIB'], '/dmdf', str(self.metadata)]
-
-    def sign(self, files, description, work):
-        files = [str(f) for f in files]
-        for start in range(0, len(files), 32):
-            # The timestamp server and Azure's signing service fail now and then. Signing a file
-            # again replaces its signature.
-            _run_online([
-                str(self.signtool), 'sign', '/fd', 'SHA256', '/tr', self.timestamp, '/td',
-                'SHA256', *self._credentials(work), '/d', description, '/du', PROJECT_URL,
-                *files[start:start + 32]
-            ], 'signtool sign')
-        if os.environ.get('WINDOWS_SIGN_VERIFY', '1') != '0':
-            # /pa: Authenticode policy; /tw warns on a missing timestamp, and check=True fails
-            # on warnings (2) as on errors (1).
-            for start in range(0, len(files), 32):
-                subprocess.run(
-                    [str(self.signtool), 'verify', '/pa', '/all', '/tw', *files[start:start + 32]],
-                    check=True)
-
-
-def find_signtool():
-    program_files = os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')
-    kits = Path(program_files) / 'Windows Kits/10/bin'
-    tools = list(kits.glob('*/x64/signtool.exe'))
-    if tools:
-        return max(tools, key=lambda p: tuple(int(n) for n in p.parents[1].name.split('.')))
-    found = shutil.which('signtool')
-    if found:
-        return Path(found)
-    raise FileNotFoundError('signtool.exe not found; install the Windows SDK')
-
-
 def _pe_files(directory):
     return sorted(p for p in directory.rglob('*')
                   if p.is_file() and p.suffix.lower() in ('.exe', '.dll'))
 
 
-def _sign_staged(work, signer):
-    """Signs each distinct binary once and copies the result to every layout that has it"""
-    groups = {}
-    for file in _pe_files(work / 'portable') + _pe_files(work / 'payload') + [work / 'setup.exe']:
-        description = (f'{PRODUCT} Update Helper'
-                       if file.name.lower() == 'helium_update_helper.exe' else PRODUCT)
-        groups.setdefault((description, release.digest(file)), []).append(file)
-
-    for description in sorted({label for label, _ in groups}):
-        originals = [paths[0] for (label, _), paths in groups.items() if label == description]
-        signer.sign(originals, description, work)
-    for original, *copies in groups.values():
-        for destination in copies:
-            shutil.copy2(original, destination)
+def staged_binaries(work):
+    """The binaries of a staging directory that are signed: every .exe and .dll of the portable
+    layout and of the installer payload, and setup.exe"""
+    return _pe_files(work / 'portable') + _pe_files(work / 'payload') + [work / 'setup.exe']
 
 
-def _vmp_sign_staged(work):
-    """Adds castlabs' VMP signature to chrome.exe and chrome.dll, after Authenticode"""
-    portable = work / 'portable'
-    payload_dll, = (work / 'payload/Helium-bin').glob('*/chrome.dll')
-    evs = (sys.executable, '-m', 'castlabs_evs.vmp', '-n', 'sign')
-    # castlabs' service; a second run keeps a signature the first one wrote.
-    _run_online([*evs, '--intermediate', str(portable / 'chrome.dll')], 'VMP signing')
-    _run_online([*evs, str(portable / 'chrome.exe'), str(portable / 'chrome.exe.sig')],
-                'VMP signing')
-    for name in VMP_SIGNATURES:
-        shutil.copy2(portable / name, payload_dll.parent / name)
+def fast_archive_compression(build_outputs):
+    """Whether the build's GN args made its installer archive with 7-Zip's fastest setting"""
+    text = (Path(build_outputs) / 'args.gn').read_text(encoding='utf-8')
+    return gn_args.parse(text, 'args.gn').get('fast_archive_compression') == 'true'
+
+
+def _check_cpu(build_outputs, arch):
+    cpu = get_target_cpu(build_outputs)
+    if arch and cpu != arch:
+        raise ValueError(f'the build is {cpu}, not {arch}')
+    return cpu
+
+
+def prepare_signing(build_outputs, output_dir, arch=None):
+    """Sets the binaries to sign aside in output_dir, which must not exist: one copy of each
+    distinct file, as <SHA-256>/<name>; returns output_dir
+
+    The installer archive is not used: repack() makes it again from the signed binaries.
+    """
+    build_outputs = Path(build_outputs).resolve()
+    output_dir = Path(output_dir).resolve()
+    _check_cpu(build_outputs, arch)
+    output_dir.mkdir(parents=True)
+    work = release.stage_build(build_outputs, _seven_zip(), arch)
+    try:
+        for file in staged_binaries(work):
+            target = output_dir / release.digest(file) / file.name
+            if not target.exists():
+                target.parent.mkdir(exist_ok=True)
+                shutil.copy2(file, target)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    count = sum(1 for _ in output_dir.glob('*/*'))
+    print(f'{count} distinct binaries to sign in {output_dir}', flush=True)
+    return output_dir
+
+
+def signed_binaries(signed_dir):
+    """The sign job's files: ({(unsigned SHA-256, name): signed file}, {name: VMP signature})
+
+    Raises ValueError for anything else in signed_dir.
+    """
+    signed_dir = Path(signed_dir)
+    binaries, signatures = {}, {}
+    for path in sorted(signed_dir.rglob('*')):
+        relative = path.relative_to(signed_dir)
+        if path.is_symlink() or (not path.is_file() and not path.is_dir()):
+            raise ValueError(f'{relative} is not a regular file')
+        if path.is_dir():
+            if len(relative.parts) == 1 and (_DIGEST.fullmatch(relative.name) or
+                                             relative.name == VMP_DIR):
+                continue
+            raise ValueError(f'unexpected directory {relative} in the signed binaries')
+        parts = relative.parts
+        if len(parts) == 2 and parts[0] == VMP_DIR and Path(parts[1]) in VMP_SIGNATURES:
+            signatures[parts[1]] = path
+        elif (len(parts) == 2 and _DIGEST.fullmatch(parts[0]) and
+              Path(parts[1]).suffix.lower() in ('.exe', '.dll')):
+            binaries[(parts[0], parts[1])] = path
+        else:
+            raise ValueError(f'unexpected file {relative.as_posix()} in the signed binaries')
+    if signatures and len(signatures) != len(VMP_SIGNATURES):
+        raise ValueError('the signed binaries have some VMP signatures but not all: ' +
+                         ', '.join(sorted(signatures)))
+    return binaries, signatures
+
+
+def _put_signed(work, signed_dir):
+    """Replaces every binary of the staging directory with the signed file of its digest and name,
+    and adds the VMP signatures beside chrome.exe and chrome.dll; every signed file must be used"""
+    binaries, signatures = signed_binaries(signed_dir)
+    used = set()
+    for file in staged_binaries(work):
+        key = (release.digest(file), file.name)
+        signed = binaries.get(key)
+        if signed is None:
+            raise ValueError(f'{file.relative_to(work).as_posix()} (SHA-256 {key[0][:16]}...) '
+                             'is not one of the binaries the package job set aside')
+        shutil.copy2(signed, file)
+        used.add(key)
+    unused = sorted(f'{digest}/{name}' for digest, name in set(binaries) - used)
+    if unused:
+        raise ValueError('signed binaries this build does not have: ' + ', '.join(unused))
+    if signatures:
+        payload_dll, = (work / 'payload/Helium-bin').glob('*/chrome.dll')
+        for name, path in signatures.items():
+            shutil.copy2(path, work / 'portable' / name)
+            shutil.copy2(path, payload_dll.parent / name)
+    print(f'{len(used)} signed binaries in place'
+          f'{", with VMP signatures" if signatures else ""}', flush=True)
 
 
 def _build_staged_packages(work, build_outputs, seven_zip):
@@ -264,7 +249,8 @@ def _build_staged_packages(work, build_outputs, seven_zip):
     ],
                    check=True)
     archive = release.load_chromium_tool('create_installer_archive')
-    # The mini installer's decoder needs Chromium's own BCJ2/LZMA settings.
+    # The mini installer's decoder needs Chromium's own BCJ2/LZMA settings. fast=False: the full
+    # compression, whatever fast_archive_compression the build had.
     archive.GetLZMAExec = lambda _: str(seven_zip)
     archive.CompressUsingLZMA(str(build_outputs), str(work / 'helium.packed.7z'),
                               str(work / 'helium.7z'), True, False, strip_time=True)
@@ -282,46 +268,41 @@ def write_checksums(files, directory, cpu):
 
 
 def package(build_outputs, output_dir, arch=None):
-    """Makes the release packages in output_dir (signed when credentials are set); returns it"""
+    """Makes the unsigned release packages in output_dir, with their checksums; returns it"""
     build_outputs = Path(build_outputs).resolve()
     output_dir = Path(output_dir).resolve()
-    cpu = get_target_cpu(build_outputs)
-    if arch and cpu != arch:
-        raise ValueError(f'the build is {cpu}, not {arch}')
-
-    signer = Signer.from_env()
-    vmp = bool(os.environ.get('EVS_PASSWD'))
-    if not signer and not vmp:
-        print('No signing credentials: making unsigned packages', flush=True)
-        packages = create_packages(build_outputs, output_dir)
-        write_checksums(packages, output_dir, cpu)
-        return output_dir
-
-    seven_zip = _seven_zip()
-    work = release.stage_build(build_outputs, seven_zip, arch)
-    if signer:
-        print(f'Signing with {signer.mode}', flush=True)
-        _sign_staged(work, signer)
-    if vmp:
-        _vmp_sign_staged(work)
-
-    # The signed inputs, so that every package can be checked to hold exactly them.
-    expected = {
-        'payload': release.inventory(work / 'payload'),
-        'portable': release.inventory(work / 'portable'),
-        'setup': release.digest(work / 'setup.exe'),
-    }
-    (installer, mini_installer, portable), staged = _build_staged_packages(
-        work, build_outputs, seven_zip)
-    release.verify_packages(work, seven_zip, installer, mini_installer, portable, expected)
-    if signer:
-        signer.sign([installer, mini_installer], f'{PRODUCT} Installer', work)
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    packages = []
-    for file in (installer, mini_installer, portable):
-        packages.append(Path(shutil.copy2(file, output_dir / file.name)))
+    cpu = _check_cpu(build_outputs, arch)
+    if fast_archive_compression(build_outputs):
+        raise ValueError('the build made its installer archive with fast_archive_compression, '
+                         'which only a signed release compresses again (repack); not packaging '
+                         'it unsigned')
+    packages = create_packages(build_outputs, output_dir)
     write_checksums(packages, output_dir, cpu)
-    shutil.rmtree(staged.parent, ignore_errors=True)
     return output_dir
 
+
+def repack(build_outputs, signed_dir, output_dir, arch=None):
+    """Makes the packages of the signed binaries in output_dir, which must not exist: the three
+    packages and nothing else, the installers not signed yet; returns output_dir"""
+    build_outputs = Path(build_outputs).resolve()
+    output_dir = Path(output_dir).resolve()
+    _check_cpu(build_outputs, arch)
+    seven_zip = _seven_zip()
+    work = release.stage_build(build_outputs, seven_zip, arch)
+    try:
+        _put_signed(work, signed_dir)
+        # The signed inputs, so that every package can be checked to hold exactly them.
+        expected = {
+            'payload': release.inventory(work / 'payload'),
+            'portable': release.inventory(work / 'portable'),
+            'setup': release.digest(work / 'setup.exe'),
+        }
+        (installer, mini_installer, portable), _ = _build_staged_packages(
+            work, build_outputs, seven_zip)
+        release.verify_packages(work, seven_zip, installer, mini_installer, portable, expected)
+        output_dir.mkdir(parents=True)
+        for file in (installer, mini_installer, portable):
+            shutil.copy2(file, output_dir / file.name)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return output_dir

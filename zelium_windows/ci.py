@@ -16,17 +16,19 @@ outputs:
     thinlto-required    true when the link started from a restored ThinLTO cache that this run
                         checks (ZELIUM_THINLTO_CHECK, the plan of build-steps.yml's setup job)
     thinlto-verdict     identical, differ or incomplete, when this job compared
-    thinlto-link-base   cold, or the SHA-256 of the archive the link restored (with
-                        ZELIUM_THINLTO_SLOT)
     thinlto-packed      true when the entries the build used are packed in ZELIUM_THINLTO_PACK,
                         for build-steps.yml's thinlto job to check, sign and publish
+
+What the link started from (thinlto-base) is `cache run`'s own finding, never the build's: build.py
+reads the base it restored only for its own plan, and `cache run` refuses to forward it.
 
 The ThinLTO cache itself is zelium_ci.thinlto's: before_build() restores it once per build and
 marks it before each job of a build that writes the remote cache; stopped() notes what a job that
 ran out of time used; finish() ends a build that finished as `thinlto stage-plan` says: it packs
 the cache (a build that writes the remote cache, after a cold link or before a required
 comparison), and compares when this job has the time: it sets the cache and the binaries linked
-with it aside (`thinlto aside`), links again without the cache, and compares (`thinlto verdict`).
+with it aside (`thinlto aside`, every one of them: a tree that lacks one is not checked), links
+again without the cache, and compares (`thinlto verdict`).
 A link without the cache that does not finish puts the build back (`thinlto put-back`) and builds
 on from it: the packages never mix the two links.
 """
@@ -44,8 +46,7 @@ from zelium_ci.thinlto import cache as thinlto_cache
 from zelium_ci.thinlto import check as thinlto_check
 from zelium_ci.thinlto import policy
 
-OUTPUTS = ('finished', 'package-here', 'thinlto-required', 'thinlto-verdict',
-           'thinlto-link-base', 'thinlto-packed')
+OUTPUTS = ('finished', 'package-here', 'thinlto-required', 'thinlto-verdict', 'thinlto-packed')
 PLATFORM = 'windows'
 TITLE = 'ThinLTO cache'
 # Of the job's time: what the link without the cache leaves for putting the build back and
@@ -136,7 +137,8 @@ def compare(out_dir, check_dir, rebuild, settings):
     adapter = platforms.get(PLATFORM)
     try:
         thinlto_check.aside(out_dir, check_dir, thinlto_check.default_binaries(adapter),
-                            thinlto_check.ADVISORY.get(PLATFORM, ()))
+                            thinlto_check.ADVISORY.get(PLATFORM, ()), require_all=True,
+                            alternatives=thinlto_check.ALTERNATIVES.get(PLATFORM, ()))
     except (OSError, Refused) as error:
         # Nothing was moved: the build stands as it was, unchecked.
         gha.warning(f'the ThinLTO cache is not checked: {error}', title=TITLE)
@@ -194,7 +196,6 @@ def finish(out_dir, check_dir, rebuild, settings=None, environ=None, now=time.ti
         'package-here': _flag(finished and plan.package_here),
         'thinlto-required': _flag(plan.check_required),
         'thinlto-verdict': verdict,
-        'thinlto-link-base': base,
         'thinlto-packed': _flag(packed),
     }, environ)
     return finished

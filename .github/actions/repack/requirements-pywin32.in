@@ -1,0 +1,4 @@
+# What package.py --repack needs to rebuild the mini installer's resources (helium-windows'
+# release.rebuild_mini_installer). requirements-pywin32.txt pins it with the hash of every file,
+# for CPython 3.12 on Windows (x64 and arm64); the command at its top writes it again.
+pywin32==311

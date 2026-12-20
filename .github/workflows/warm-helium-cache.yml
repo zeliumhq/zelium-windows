@@ -59,6 +59,7 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}
       key: ${{ steps.check.outputs.key }}
+      slot: ${{ steps.check.outputs.slot }}
       zelium-sha: ${{ steps.check.outputs.zelium-sha }}
       matrix: ${{ steps.check.outputs.matrix }}
       shards: ${{ steps.check.outputs.shards }}
@@ -75,6 +76,7 @@ jobs:
         env:
           TAG: ${{ inputs.helium-tag }}
           SHARDS: ${{ inputs.shards }}
+          EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH }}
           GH_TOKEN: ${{ github.token }}
           HAS_CACHE: >-
             ${{ secrets.ZELIUM_CACHE_ENDPOINT != '' && secrets.ZELIUM_CACHE_CA_CERT != '' &&
@@ -95,6 +97,16 @@ jobs:
           if ! [[ "$SHARDS" =~ ^([1-9]|1[0-6])$ ]]; then
             echo "::error::shards must be a whole number from 1 to 16, not '${SHARDS}'"
             exit 1
+          fi
+          # The official x64 build's slot in the cache's epoch, as build-steps.yml's
+          # ZELIUM_CACHE_SLOT: a build of a newer epoch turns down manifests of an older one.
+          if ! [[ "$EPOCH" =~ ^[0-9]*$ ]]; then
+            echo "::error::The variable ZELIUM_CACHE_MIN_EPOCH is not a number: $EPOCH"
+            exit 1
+          fi
+          slot=win-x64-official
+          if [ -n "$EPOCH" ] && [ "$EPOCH" != 0 ]; then
+            slot="${slot}_e${EPOCH}"
           fi
 
           api() {
@@ -149,8 +161,8 @@ jobs:
 
           key="$(python3 "$ZELIUM_CI/zelium_ci" slot warm-key --helium-version "$TAG" \
               --helium-commit "$chromium")"
-          # win-x64-official.helium-<key>.shard-<n> has to fit the proxy's 64 characters.
-          if ! python3 "$ZELIUM_CI/zelium_ci" slot check win-x64-official --warm-key "$key" \
+          # <slot>.helium-<key>.shard-<n> has to fit the proxy's 64 characters.
+          if ! python3 "$ZELIUM_CI/zelium_ci" slot check "$slot" --warm-key "$key" \
               --shards "$SHARDS"; then
             echo "::error::the warm-up slots of ${key} are not valid slot names"
             exit 1
@@ -160,6 +172,7 @@ jobs:
             echo "tag=${TAG}"
             echo "commit=${sha}"
             echo "key=${key}"
+            echo "slot=${slot}"
             echo "zelium-sha=${zelium}"
             echo "shards=${SHARDS}"
             echo "matrix=$(seq -s, 1 "$SHARDS" | sed 's/.*/[&]/')"
@@ -173,7 +186,7 @@ jobs:
             echo "| helium-windows | \`${sha}\` |"
             echo "| helium-chromium | \`${chromium}\` |"
             echo "| zelium | \`${zelium}\` (main) |"
-            echo "| Slots | \`win-x64-official.helium-${key}.shard-1\` to \`-${SHARDS}\` |"
+            echo "| Slots | \`${slot}.helium-${key}.shard-1\` to \`-${SHARDS}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   shard:
@@ -199,5 +212,6 @@ jobs:
       shard: ${{ matrix.shard }}
       shards: ${{ fromJSON(needs.check.outputs.shards) }}
       warm-key: ${{ needs.check.outputs.key }}
+      slot: ${{ needs.check.outputs.slot }}
       helium-commit: ${{ needs.check.outputs.commit }}
       zelium-sha: ${{ needs.check.outputs.zelium-sha }}

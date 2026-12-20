@@ -139,6 +139,7 @@ jobs:
           ARCH: ${{ inputs.arch }}
           RUNNER: ${{ inputs.runner }}
           REPRO: ${{ inputs.repro }}
+          EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH }}
         run: |
           ci="$ZELIUM_CI/zelium_ci"
           sha=$(git -C zelium rev-parse HEAD)
@@ -157,9 +158,18 @@ jobs:
             *) echo "::error::Unknown arch $ARCH"; exit 1 ;;
           esac
           # A repro build's slot, this run's own (README.md, "Reproducible builds"), and its shards'
-          # under it, which have to fit reapi-trust-proxy's 64 characters.
+          # under it, which have to fit reapi-trust-proxy's 64 characters. In the cache's epoch
+          # (the variable ZELIUM_CACHE_MIN_EPOCH, as build-steps.yml's ZELIUM_CACHE_SLOT), which
+          # `cache run --min-epoch` requires of every slot it reads.
           shards=16
           repro_slot=$(python3 "$ci" slot repro --platform windows --arch x64 --run-id "$GITHUB_RUN_ID")
+          if ! [[ "$EPOCH" =~ ^[0-9]*$ ]]; then
+            echo "::error::The variable ZELIUM_CACHE_MIN_EPOCH is not a number: $EPOCH"
+            exit 1
+          fi
+          if [ -n "$EPOCH" ] && [ "$EPOCH" != 0 ]; then
+            repro_slot="${repro_slot}_e${EPOCH}"
+          fi
           if [ "$REPRO" = true ] &&
               ! python3 "$ci" slot check "$repro_slot" --warm-key "$warm_key" --shards "$shards"; then
             echo "::error::The repro shards' slots under $repro_slot are not valid slot names"
@@ -356,13 +366,15 @@ jobs:
       zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
 
   # One job per architecture, not a matrix: check_packages needs each one's packages-sha256, and a
-  # matrix job's outputs are those of whichever leg finished last.
+  # matrix job's outputs are those of whichever leg finished last. The builds start without
+  # waiting for the check job, which runs beside them: nothing is released unless it passed
+  # (check_packages and publish need it), and the cache job, not it, decides who gets the cache.
   build-x64:
     name: Build x64
-    needs: [prepare, check, cache, repro-shards]
+    needs: [prepare, cache, repro-shards]
     # After a repro build's shards, whichever of them succeeded; or none, in any other build.
     if: >-
-      !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' &&
+      !cancelled() && needs.prepare.result == 'success' &&
       needs.cache.result == 'success' && needs.prepare.outputs.x64 == 'true'
     permissions: &build-permissions
       contents: read
@@ -376,7 +388,9 @@ jobs:
     # Every stage runs the build's code as the runner's administrator. The cache's credentials go
     # only to a build that uses the cache, which the cache job allows for a zelium commit on
     # zelium's main alone; the signing credentials only to a release from main, whose commit the
-    # cache job checked the same way. Anything else gets them empty.
+    # cache job checked the same way, and in build-steps.yml only to its sign and sign-installers
+    # jobs, in the environment release, which run none of the build's code. Anything else gets
+    # them empty.
     secrets: &build-secrets
       ZELIUM_CACHE_ENDPOINT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
       ZELIUM_CACHE_CA_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
@@ -403,13 +417,15 @@ jobs:
       release-check: ${{ inputs.release-check }}
       thinlto-check: ${{ inputs.thinlto-check }}
       repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
+      # smoke.yml as soon as the packages are there; a failed smoke test fails this job.
+      smoke: ${{ !inputs.repro }}
 
   build-arm64:
     name: Build arm64
-    needs: [prepare, check, cache, repro-shards]
+    needs: [prepare, cache, repro-shards]
     # After a repro build's shards, whichever of them succeeded; or none, in any other build.
     if: >-
-      !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' &&
+      !cancelled() && needs.prepare.result == 'success' &&
       needs.cache.result == 'success' && needs.prepare.outputs.arm64 == 'true'
     permissions: *build-permissions
     uses: ./.github/workflows/build-steps.yml
@@ -426,39 +442,23 @@ jobs:
       release-check: ${{ inputs.release-check }}
       thinlto-check: ${{ inputs.thinlto-check }}
       repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
-
-  # The packages start and work on a GitHub-hosted runner (smoke.yml): the portable zip and the
-  # installer, each headless with its sandbox. Nothing is published without it.
-  smoke:
-    name: Smoke test
-    needs: [prepare, build-x64, build-arm64]
-    if: >-
-      !cancelled() && needs.prepare.result == 'success' && !inputs.repro &&
-      (needs.prepare.outputs.x64 != 'true' || needs.build-x64.result == 'success') &&
-      (needs.prepare.outputs.arm64 != 'true' || needs.build-arm64.result == 'success')
-    strategy:
-      matrix:
-        arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
-      fail-fast: false
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/smoke.yml
-    with:
-      arch: ${{ matrix.arch }}
+      # smoke.yml as soon as the packages are there; a failed smoke test fails this job.
+      smoke: ${{ !inputs.repro }}
 
   # Both release modes use this job to attest and verify the packages (zelium_ci release
   # verify-packages): exactly the files of the requested architectures, each the one its build
-  # job's package step reported as packages-sha256 (a job output, which no artifact can rewrite),
-  # and after the attestation, each attested by this workflow on this ref in this run. Only the
-  # later publish job can write releases.
+  # job's package step reported as packages-sha256 (for a signed release, its sign-installers
+  # job's: a job output, which no artifact can rewrite), and after the attestation, each attested
+  # by this workflow on this ref in this run. Only the later publish job can write releases. Not
+  # in the environment release: a release check never waits on it.
   check_packages:
     name: Verify release package provenance
-    needs: [prepare, build-x64, build-arm64, smoke]
-    # Optional stages of the reusable workflow can be skipped. Require every requested build and
-    # the smoke test to have succeeded.
+    needs: [prepare, check, build-x64, build-arm64]
+    # Optional stages of the reusable workflow can be skipped. Require the source checks and every
+    # requested build, its smoke test (build-steps.yml's, with smoke: true) included, to have
+    # succeeded.
     if: >-
-      !cancelled() && needs.prepare.result == 'success' && needs.smoke.result == 'success' &&
+      !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' &&
       (needs.prepare.outputs.x64 != 'true' || needs.build-x64.result == 'success') &&
       (needs.prepare.outputs.arm64 != 'true' || needs.build-arm64.result == 'success') &&
       (inputs.release-check || inputs.do-release) && !inputs.repro && github.ref == 'refs/heads/main'
@@ -562,14 +562,17 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build-x64, build-arm64, smoke, check_packages]
+    needs: [prepare, check, build-x64, build-arm64, check_packages]
     if: >-
       !cancelled() && !failure() && needs.prepare.result == 'success' &&
+      needs.check.result == 'success' &&
       (needs.prepare.outputs.x64 != 'true' || needs.build-x64.result == 'success') &&
       (needs.prepare.outputs.arm64 != 'true' || needs.build-arm64.result == 'success') &&
-      needs.smoke.result == 'success' && needs.check_packages.result == 'success' &&
+      needs.check_packages.result == 'success' &&
       inputs.do-release && !inputs.release-check && !inputs.repro
     runs-on: ubuntu-latest
+    # The environment of the release's secrets, which allows main only.
+    environment: release
     permissions:
       contents: write
     env:

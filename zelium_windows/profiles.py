@@ -71,5 +71,12 @@ def windows_args(arm, profile):
             # Keep PGO and ThinLTO. LLD can order equally weighted functions by the
             # order of profile records, changing chrome.dll across x64 builds.
             flags['enable_call_graph_profile_sort'] = 'false'
+        if os.environ.get('SIGNING') == 'true':
+            # A signed release (build-steps.yml's SIGNING) ships no installer archive of the
+            # build's own: repack makes it again from the signed binaries with full compression,
+            # so the build makes its own with 7-Zip's fastest setting, minutes sooner. Unsigned
+            # packaging refuses a build with it (zelium_windows/packaging.py). Not in the ThinLTO
+            # cache's salt, which only the link edges' flags are.
+            flags['fast_archive_compression'] = 'true'
         return merge(helium, _OFFICIAL, flags)
     return merge(helium, _FAST)

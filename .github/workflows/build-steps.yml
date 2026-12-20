@@ -3,8 +3,9 @@
 name: Build Windows stages
 
 # The build in up to 12 stages of up to 6 hours that hand the tree on as an artifact;
-# chain.py says who may do what. stage-N and package run the build's code; setup, cache-N,
-# thinlto, gate and delete-tree run zelium's CI package, of the zelium commit.
+# chain.py says who may do what. stage-N, package, repack and smoke run the build's code; setup,
+# cache-N, thinlto, gate, sign, sign-installers and delete-tree run zelium's CI package, of the
+# commit the repository's submodule pins.
 
 on:
   workflow_call:
@@ -35,7 +36,7 @@ on:
       warm-key:
         description: >-
           <Helium version>-<12 hex digits of its helium-chromium commit>, for the manifests of a
-          cache warm-up of this Helium (warm-helium-cache.yml)
+          cache warm-up of this Helium (warm-helium-cache.yml); a release uses none
         required: false
         default: ''
         type: string
@@ -63,6 +64,12 @@ on:
         required: false
         default: ''
         type: string
+      smoke:
+        description: >-
+          Run smoke.yml on the packages as soon as they are there; its failure fails the build
+        required: false
+        type: boolean
+        default: false
     # main.yml passes the cache's only to a build that uses it, and the signing ones only to a
     # release from main.
     secrets:
@@ -94,15 +101,17 @@ on:
         required: false
     outputs:
       packages-sha256:
-        description: The sha256sum lines of the packages, from the job that made them
+        description: >-
+          The sha256sum lines of the packages, from the job that made them (sign-installers for
+          a signed release)
         value: >-
-          ${{ jobs.package.outputs.packages-sha256 || jobs.stage-12.outputs.packages-sha256
-          || jobs.stage-11.outputs.packages-sha256 || jobs.stage-10.outputs.packages-sha256
-          || jobs.stage-9.outputs.packages-sha256 || jobs.stage-8.outputs.packages-sha256
-          || jobs.stage-7.outputs.packages-sha256 || jobs.stage-6.outputs.packages-sha256
-          || jobs.stage-5.outputs.packages-sha256 || jobs.stage-4.outputs.packages-sha256
-          || jobs.stage-3.outputs.packages-sha256 || jobs.stage-2.outputs.packages-sha256
-          || jobs.stage-1.outputs.packages-sha256 }}
+          ${{ jobs.sign-installers.outputs.packages-sha256 || jobs.package.outputs.packages-sha256
+          || jobs.stage-12.outputs.packages-sha256 || jobs.stage-11.outputs.packages-sha256
+          || jobs.stage-10.outputs.packages-sha256 || jobs.stage-9.outputs.packages-sha256
+          || jobs.stage-8.outputs.packages-sha256 || jobs.stage-7.outputs.packages-sha256
+          || jobs.stage-6.outputs.packages-sha256 || jobs.stage-5.outputs.packages-sha256
+          || jobs.stage-4.outputs.packages-sha256 || jobs.stage-3.outputs.packages-sha256
+          || jobs.stage-2.outputs.packages-sha256 || jobs.stage-1.outputs.packages-sha256 }}
       thinlto-ok:
         description: Whether the link may be released, as far as the ThinLTO cache goes
         value: ${{ jobs.gate.outputs.ok }}
@@ -115,9 +124,14 @@ permissions:
 env:
   COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}
   HELIUM_KEY: ${{ inputs.warm-key }}
-  ZELIUM_CACHE_SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}
-  # The signing credentials go only to a release of main, and only to the package job: a stage
-  # that finishes the build of a release leaves the packaging to a fresh runner.
+  ZELIUM_CACHE_MIN_EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH || '0' }}
+  ZELIUM_CACHE_SLOT: >-
+    ${{ format('win-{0}-{1}{2}', inputs.arch, inputs.profile,
+    (vars.ZELIUM_CACHE_MIN_EPOCH != '' && vars.ZELIUM_CACHE_MIN_EPOCH != '0') &&
+    format('_e{0}', vars.ZELIUM_CACHE_MIN_EPOCH) || '') }}
+  # A release of main is signed: the package job sets the binaries aside for sign, repack makes
+  # the packages of the signed ones, and sign-installers signs those. No stage packages it, and
+  # no job that runs the build's code gets a signing credential.
   SIGNING: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' }}
 
 jobs:
@@ -165,9 +179,11 @@ jobs:
       manifest-sha256: ${{ steps.stage.outputs.manifest-sha256 }}
       thinlto-sha256: ${{ steps.stage.outputs.thinlto-sha256 }}
       thinlto-base: ${{ steps.stage.outputs.thinlto-base }}
+      thinlto-base-out: ${{ steps.stage.outputs.thinlto-base-out }}
       thinlto-verdict: ${{ steps.stage.outputs.thinlto-verdict }}
       packages-sha256: ${{ steps.package.outputs.packages-sha256 }}
-    # The tree of the stage before: the only job of needs with that output.
+    # The tree (and what the link starts from) of the stage before: the only job of needs with
+    # that output.
     steps: &stage-steps
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -187,12 +203,15 @@ jobs:
           job-minutes: 360
           manifest-artifact: zelium-cache-manifest-${{ inputs.arch }}-${{ env.ZELIUM_STAGE }}
           cache: ${{ inputs.cache }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          cache-min-epoch: ${{ env.ZELIUM_CACHE_MIN_EPOCH }}
           cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
           cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
           cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
           cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
-          cache-warm-key: ${{ inputs.warm-key }}
+          cache-warm-key: ${{ !inputs.release-build && inputs.warm-key || '' }}
           thinlto-check: ${{ needs.setup.outputs.check }}
+          thinlto-base-in: ${{ join(needs.*.outputs.thinlto-base-out, '') }}
           repro-slot: ${{ inputs.repro-slot }}
           package-allowed: ${{ env.SIGNING != 'true' }}
       - uses: ./.github/actions/package
@@ -211,6 +230,7 @@ jobs:
       needs.stage-1.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: &sign
       contents: read
       id-token: write
@@ -293,6 +313,7 @@ jobs:
       needs.stage-2.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "2"
@@ -320,6 +341,7 @@ jobs:
       needs.stage-3.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "3"
@@ -347,6 +369,7 @@ jobs:
       needs.stage-4.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "4"
@@ -374,6 +397,7 @@ jobs:
       needs.stage-5.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "5"
@@ -401,6 +425,7 @@ jobs:
       needs.stage-6.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "6"
@@ -428,6 +453,7 @@ jobs:
       needs.stage-7.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "7"
@@ -455,6 +481,7 @@ jobs:
       needs.stage-8.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "8"
@@ -482,6 +509,7 @@ jobs:
       needs.stage-9.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "9"
@@ -509,6 +537,7 @@ jobs:
       needs.stage-10.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "10"
@@ -536,6 +565,7 @@ jobs:
       needs.stage-11.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "11"
@@ -563,14 +593,16 @@ jobs:
       needs.stage-12.outputs.manifest-sha256 != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions: *sign
     env:
       ZELIUM_STAGE: "12"
     steps: *sign-manifest
 
   # The build finished in a stage without the time to compare (when planned) and package there,
-  # or it is a release, whose signing credentials no stage gets: a fresh runner does both from
-  # the tree that stage handed on.
+  # or it is a release, which no stage packages: a fresh runner does both from the tree that
+  # stage handed on. For a signed release it packages nothing yet: it sets the binaries to sign
+  # aside (unsigned-pe-sha256).
   package:
     name: Package
     needs: [setup, stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12]
@@ -582,6 +614,7 @@ jobs:
     outputs:
       thinlto-verdict: ${{ steps.stage.outputs.thinlto-verdict }}
       packages-sha256: ${{ steps.package.outputs.packages-sha256 }}
+      unsigned-pe-sha256: ${{ steps.package.outputs.unsigned-pe-sha256 }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
@@ -607,12 +640,21 @@ jobs:
           save-tree: false
           job-minutes: 360
           cache: ${{ inputs.cache == 'off' && 'off' || 'read' }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          cache-min-epoch: ${{ env.ZELIUM_CACHE_MIN_EPOCH }}
           cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
           cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
           cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
           cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
-          cache-warm-key: ${{ inputs.warm-key }}
+          cache-warm-key: ${{ !inputs.release-build && inputs.warm-key || '' }}
           thinlto-check: ${{ needs.setup.outputs.check }}
+          thinlto-base-in: >-
+            ${{ needs.stage-12.outputs.thinlto-base-out || needs.stage-11.outputs.thinlto-base-out
+            || needs.stage-10.outputs.thinlto-base-out || needs.stage-9.outputs.thinlto-base-out
+            || needs.stage-8.outputs.thinlto-base-out || needs.stage-7.outputs.thinlto-base-out
+            || needs.stage-6.outputs.thinlto-base-out || needs.stage-5.outputs.thinlto-base-out
+            || needs.stage-4.outputs.thinlto-base-out || needs.stage-3.outputs.thinlto-base-out
+            || needs.stage-2.outputs.thinlto-base-out || needs.stage-1.outputs.thinlto-base-out }}
           repro-slot: ${{ inputs.repro-slot }}
       - name: Check that the build is complete
         if: steps.stage.outputs.finished != 'true'
@@ -627,16 +669,7 @@ jobs:
         id: package
         with:
           arch: ${{ inputs.arch }}
-          azure-tenant-id: ${{ env.SIGNING == 'true' && secrets.AZURE_TENANT_ID || '' }}
-          azure-client-id: ${{ env.SIGNING == 'true' && secrets.AZURE_CLIENT_ID || '' }}
-          azure-client-secret: ${{ env.SIGNING == 'true' && secrets.AZURE_CLIENT_SECRET || '' }}
-          azure-signing-endpoint: ${{ env.SIGNING == 'true' && secrets.AZURE_SIGNING_ENDPOINT || '' }}
-          azure-signing-account: ${{ env.SIGNING == 'true' && secrets.AZURE_SIGNING_ACCOUNT || '' }}
-          azure-signing-certificate-name: ${{ env.SIGNING == 'true' && secrets.AZURE_SIGNING_CERTIFICATE_NAME || '' }}
-          windows-pfx-base64: ${{ env.SIGNING == 'true' && secrets.WINDOWS_PFX_BASE64 || '' }}
-          windows-pfx-password: ${{ env.SIGNING == 'true' && secrets.WINDOWS_PFX_PASSWORD || '' }}
-          evs-account-name: ${{ env.SIGNING == 'true' && vars.EVS_ACCOUNT_NAME || '' }}
-          evs-passwd: ${{ env.SIGNING == 'true' && secrets.EVS_PASSWD || '' }}
+          prepare-signing: ${{ env.SIGNING }}
 
   incomplete:
     name: Check the build finished
@@ -660,7 +693,8 @@ jobs:
     name: Check the ThinLTO link
     needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, package]
     if: >-
-      !cancelled() && join(needs.*.outputs.packages-sha256, '') != ''
+      !cancelled() && (join(needs.*.outputs.packages-sha256, '') != '' ||
+      needs.package.outputs.unsigned-pe-sha256 != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -679,10 +713,199 @@ jobs:
           python3 "$ZELIUM_CI/zelium_ci" thinlto gate --release "$RELEASE"
           --base "$BASE" --verdict "$VERDICT"
 
+  # The binaries' signatures, in the environment release (which holds the signing credentials):
+  # no build code and no tree, only the binaries the package job set aside, checked against the
+  # digest it reported. Only for a release of main whose link passed the gate.
+  sign:
+    name: Sign the binaries
+    needs: [package, gate]
+    if: >-
+      !cancelled() && needs.package.result == 'success' && needs.gate.outputs.ok == 'true' &&
+      needs.package.outputs.unsigned-pe-sha256 != '' &&
+      inputs.release-build && !inputs.release-check && inputs.repro-slot == '' &&
+      github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      signed-pe-sha256: ${{ steps.hash.outputs.signed-pe-sha256 }}
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zelium-ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zelium-unsigned-pe-${{ inputs.arch }}
+          path: unsigned
+      - name: Check the binaries
+        shell: bash
+        env:
+          SHA256: ${{ needs.package.outputs.unsigned-pe-sha256 }}
+        run: >-
+          python "$ZELIUM_CI/zelium_ci" artifact verify-set --dir unsigned
+          --expected-sha256 "$SHA256"
+      - uses: ./.github/actions/sign
+        with:
+          what: binaries
+          input: unsigned
+          output: signed
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          azure-signing-endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          azure-signing-account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          azure-signing-certificate-name: ${{ secrets.AZURE_SIGNING_CERTIFICATE_NAME }}
+          windows-pfx-base64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          evs-account-name: ${{ vars.EVS_ACCOUNT_NAME }}
+          evs-passwd: ${{ secrets.EVS_PASSWD }}
+      - name: Hash the signed binaries
+        id: hash
+        shell: bash
+        run: python "$ZELIUM_CI/zelium_ci" artifact hash signed --output signed-pe-sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zelium-signed-pe-${{ inputs.arch }}
+          path: signed/
+          if-no-files-found: error
+          overwrite: true
+
+  # The packages of the signed binaries and the tree, on a build runner: it runs the build's code
+  # and gets no signing credential. sign-installers signs the installers it assembled.
+  repack:
+    name: Package the signed binaries
+    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, sign]
+    if: >-
+      !cancelled() && needs.sign.result == 'success' &&
+      needs.sign.outputs.signed-pe-sha256 != ''
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 120
+    outputs:
+      repacked-sha256: ${{ steps.repack.outputs.repacked-sha256 }}
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-environment
+        with:
+          zelium-sha: ${{ inputs.zelium-sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zelium-signed-pe-${{ inputs.arch }}
+          path: signed-pe
+      - name: Check the signed binaries
+        shell: bash
+        env:
+          SHA256: ${{ needs.sign.outputs.signed-pe-sha256 }}
+        run: >-
+          python "$ZELIUM_CI/zelium_ci" artifact verify-set --dir signed-pe
+          --expected-sha256 "$SHA256"
+      - uses: ./.github/actions/repack
+        id: repack
+        with:
+          arch: ${{ inputs.arch }}
+          signed-pe: signed-pe
+          tree-sha256: >-
+            ${{ needs.stage-12.outputs.tree-sha256 || needs.stage-11.outputs.tree-sha256
+            || needs.stage-10.outputs.tree-sha256 || needs.stage-9.outputs.tree-sha256
+            || needs.stage-8.outputs.tree-sha256 || needs.stage-7.outputs.tree-sha256
+            || needs.stage-6.outputs.tree-sha256 || needs.stage-5.outputs.tree-sha256
+            || needs.stage-4.outputs.tree-sha256 || needs.stage-3.outputs.tree-sha256
+            || needs.stage-2.outputs.tree-sha256 || needs.stage-1.outputs.tree-sha256 }}
+
+  # The installers' signatures, in the environment release, of the packages repack reported;
+  # their sha256sum lines are the build's packages-sha256.
+  sign-installers:
+    name: Sign the installers
+    needs: [repack, gate]
+    if: >-
+      !cancelled() && needs.repack.result == 'success' &&
+      needs.repack.outputs.repacked-sha256 != '' && needs.gate.outputs.ok == 'true' &&
+      inputs.release-build && !inputs.release-check && inputs.repro-slot == '' &&
+      github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      packages-sha256: ${{ steps.packages.outputs.packages-sha256 }}
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zelium-ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zelium-repacked-${{ inputs.arch }}
+          path: repacked
+      - name: Check the packages
+        shell: bash
+        env:
+          SHA256: ${{ needs.repack.outputs.repacked-sha256 }}
+        run: >-
+          python "$ZELIUM_CI/zelium_ci" artifact verify-set --dir repacked
+          --expected-sha256 "$SHA256"
+      - uses: ./.github/actions/sign
+        with:
+          what: installers
+          input: repacked
+          output: signed
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          azure-signing-endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          azure-signing-account: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          azure-signing-certificate-name: ${{ secrets.AZURE_SIGNING_CERTIFICATE_NAME }}
+          windows-pfx-base64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          windows-pfx-password: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+      - name: Hash the packages
+        shell: bash
+        run: python "$ZELIUM_CI/zelium_ci" artifact hash signed --manifest-file packages.sha256
+      - name: Report the packages
+        id: packages
+        shell: bash
+        run: |
+          {
+            echo 'packages-sha256<<ZELIUM_PACKAGES_EOF'
+            cat packages.sha256
+            echo 'ZELIUM_PACKAGES_EOF'
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zelium-windows-${{ inputs.arch }}
+          path: signed/
+          if-no-files-found: error
+          overwrite: true
+
+  # The smoke test of the packages (smoke.yml, which runs the build's code), as soon as they are
+  # there: it does not wait for the ThinLTO cache's publishing.
+  smoke:
+    name: Smoke test
+    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, package, sign-installers]
+    if: >-
+      !cancelled() && inputs.smoke && join(needs.*.outputs.packages-sha256, '') != ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/smoke.yml
+    with:
+      arch: ${{ inputs.arch }}
+
   # Runs no build code, and signs as this workflow on main, which a later build verifies before it
-  # unpacks the archive. Resets the slot when a check found differences; publishes the archive of
-  # a link without a restored cache, or of one with a restored cache this run checked. `thinlto
-  # plan` counts the two verdict steps in earlier runs.
+  # unpacks the archive or links cold for a reset marker. Resets the slot when a check found
+  # differences; publishes the archive of a link without a restored cache, or of one with a
+  # restored cache this run checked. `thinlto plan` counts the two verdict steps in earlier runs.
   thinlto:
     name: Publish the ThinLTO cache
     needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, package]
@@ -692,6 +915,7 @@ jobs:
       join(needs.*.outputs.thinlto-sha256, '') != '' && !contains(needs.*.result, 'failure'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    environment: cache-write
     permissions: *sign
     env:
       ARCHIVE_SHA256: ${{ join(needs.*.outputs.thinlto-sha256, '') }}
@@ -714,7 +938,9 @@ jobs:
         if: env.VERDICT == 'differ'
         run: >-
           echo "::warning title=ThinLTO cache::The link with the restored cache gave other
-          bytes than one without it; resetting $ZELIUM_CACHE_SLOT.thinlto"
+          bytes than one without it; resetting $ZELIUM_CACHE_SLOT.thinlto. To turn down the
+          archive $BASE everywhere, list it in ci/revoked.txt of zelium or raise
+          ZELIUM_CACHE_MIN_EPOCH (README.md, Revoking cache files)"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.decide.outputs.action != 'none'
         with:
@@ -747,10 +973,23 @@ jobs:
         if: steps.decide.outputs.action == 'publish'
         with:
           subject-path: thinlto.tar.zst
+      # A build that finds the marker in the slot links cold only when it verifies the marker as
+      # this workflow's, of that slot: anyone else's file there is no reset.
+      - name: Write the reset marker
+        id: marker
+        if: steps.decide.outputs.action == 'reset'
+        run: >-
+          python3 "$ZELIUM_CI/zelium_ci" thinlto reset-marker --slot "$ZELIUM_CACHE_SLOT.thinlto"
+          --out "$RUNNER_TEMP/zelium-thinlto-reset/reset"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.decide.outputs.action == 'reset'
+        with:
+          subject-path: ${{ steps.marker.outputs.path }}
       - name: Reset the ThinLTO cache
         if: steps.decide.outputs.action == 'reset'
         env:
           MODE: ${{ inputs.cache }}
+          MARKER_SHA256: ${{ steps.marker.outputs.sha256 }}
           PROXY: ${{ steps.proxy.outputs.path }}
           PROXY_SHA256: ${{ steps.proxy.outputs.sha256 }}
           ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
@@ -759,9 +998,11 @@ jobs:
           ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
         run: >-
           python3 "$ZELIUM_CI/zelium_ci" cache reset-file --slot "$ZELIUM_CACHE_SLOT.thinlto"
-          --mode "$MODE" --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
+          --expected-sha256 "$MARKER_SHA256" --mode "$MODE"
+          --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
       # The archive replaces the slot's only while the slot holds the one this build restored
-      # (anything after a cold link): a build never puts back what a check reset.
+      # (after a cold link: nothing, a reset marker or a revoked file): a build never puts back
+      # what a check reset.
       - name: Publish the ThinLTO cache
         if: steps.decide.outputs.action == 'publish'
         env:
@@ -775,13 +1016,14 @@ jobs:
         run: >-
           python3 "$ZELIUM_CI/zelium_ci" cache publish-file --file thinlto.tar.zst
           --expected-sha256 "$ARCHIVE_SHA256" --slot "$ZELIUM_CACHE_SLOT.thinlto"
-          --base "$BASE" --mode "$MODE" --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
+          --base "$BASE" --revoked-file "$ZELIUM_CI/revoked.txt" --mode "$MODE"
+          --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
 
   # The tree is tens of GB and billed by the hour; once packaged it is not needed. After a
   # failure it stays, so that "Re-run failed jobs" continues from it.
   delete-tree:
     name: Delete the build tree
-    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, package]
+    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, package, repack, sign-installers]
     if: >-
       !cancelled() && !failure() && join(needs.*.outputs.packages-sha256, '') != ''
     runs-on: ubuntu-latest

@@ -14,6 +14,14 @@ outputs:
 runs:
   using: composite
   steps:
+    # The CI package needs Python 3.10 or later, which a Windows image need not have on PATH; the
+    # jobs that run no build code (sign, sign-installers) run it right after this. Ubuntu's has it.
+    - name: Set up Python 3.12
+      if: runner.os == 'Windows'
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: '3.12'
+
     # From the commit the workflow runs at: the gitlink in its tree, not the submodule's working
     # tree, which a checkout of another zelium may have filled. A fresh directory each time, and
     # the commit checked after the fetch.

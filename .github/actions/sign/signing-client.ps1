@@ -1,4 +1,4 @@
-# One attempt at installing the Azure signing client into the working directory; the package
+# One attempt at installing the Azure signing client into the working directory; the sign
 # action runs it through zelium_ci's retry. nuget may take what a failed attempt left for an
 # installed package, so each attempt starts without it.
 $ErrorActionPreference = 'Stop'

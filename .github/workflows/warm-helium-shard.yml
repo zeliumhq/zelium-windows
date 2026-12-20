@@ -45,7 +45,8 @@ on:
       slot:
         description: >-
           The slot the shard's goes under, <slot>.helium-<warm-key>.shard-<shard>: the official x64
-          build's, or a repro build's own (main.yml)
+          build's, or a repro build's own (main.yml), each with the cache's epoch (_e<N>) when the
+          variable ZELIUM_CACHE_MIN_EPOCH sets one, which `cache run --min-epoch` requires
         required: false
         default: win-x64-official
         type: string
@@ -69,6 +70,7 @@ permissions:
 
 env:
   WARM_SLOT: ${{ inputs.slot }}.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
+  ZELIUM_CACHE_MIN_EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH || '0' }}
 
 jobs:
   compile:
@@ -148,6 +150,13 @@ jobs:
           go-version-file: ${{ env.ZELIUM_CI_ROOT }}\tools\reapi-trust-proxy\go.mod
           cache: false
 
+      # Started by prepare-environment, in the background since (windows-sdk.ps1).
+      - name: Wait for the Windows SDK
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -NonInteractive -File .github\actions\prepare-environment\windows-sdk.ps1 wait
+          if ($LASTEXITCODE) { throw "The Windows SDK is not ready: $LASTEXITCODE" }
+
       # The shard's slot, signed by this workflow: a shard that ran before (a re-run) left a
       # manifest there, which this one loads and adds to. `cache run` (see the stage action) runs
       # build.py as untrusted code with the proxy, and hands the manifest on only when the proxy
@@ -173,7 +182,9 @@ jobs:
             '--signer-workflow', 'warm-helium-shard.yml', '--ok-status', '0,42',
             '--address-env', 'SISO_REAPI_ADDRESS', '--mode-env', 'ZELIUM_REMOTE_CACHE',
             '--manifest-out', (Join-Path $env:RUNNER_TEMP 'zelium-cache-manifest\ac.new.zst'),
-            '--forward-output', 'finished', '--cwd', $env:ZELIUM_ROOT
+            '--forward-output', 'finished', '--cwd', $env:ZELIUM_ROOT,
+            '--min-epoch', $env:ZELIUM_CACHE_MIN_EPOCH,
+            '--revoked-file', (Join-Path $env:ZELIUM_CI 'revoked.txt')
           )
           $warm = @('--warm', $env:SHARD)
           # The pinned Helium, which zelium's patches are written against: the build's own tree.
@@ -236,6 +247,8 @@ jobs:
     if: needs.compile.outputs.manifest-sha256 != '' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # As build-steps.yml's jobs that write the cache.
+    environment: cache-write
     permissions:
       contents: read
       id-token: write

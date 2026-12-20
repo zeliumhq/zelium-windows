@@ -1,137 +1,83 @@
 name: Package Zelium
 description: >-
-  Sign the build when signing credentials are given, make the installer, the mini installer and
-  the portable zip, and upload them as the artifact zelium-windows-<arch>. Without credentials
-  the packages are unsigned. Expects prepare-environment's ZELIUM_ROOT and ZELIUM_CI.
+  Make the unsigned installer, mini installer and portable zip of a finished build and upload them
+  as the artifact zelium-windows-<arch>; or, for a signed release (prepare-signing), set the
+  binaries to sign aside as the artifact zelium-unsigned-pe-<arch> for build-steps.yml's sign job.
+  It signs nothing and gets no signing credential. The contract of build-steps.yml (zelium's
+  ci/zelium_ci/chain.py); expects prepare-environment's ZELIUM_ROOT and ZELIUM_CI.
 inputs:
   arch:
     description: x64 or arm64
     required: true
-  azure-tenant-id:
-    description: Azure Artifact Signing (Trusted Signing); all six azure-* inputs or none
-    default: ''
-  azure-client-id:
-    description: Azure Artifact Signing
-    default: ''
-  azure-client-secret:
-    description: Azure Artifact Signing
-    default: ''
-  azure-signing-endpoint:
-    description: Azure Artifact Signing, e.g. https://weu.codesigning.azure.net
-    default: ''
-  azure-signing-account:
-    description: Azure Artifact Signing account name
-    default: ''
-  azure-signing-certificate-name:
-    description: Azure Artifact Signing certificate profile name
-    default: ''
-  windows-pfx-base64:
-    description: A code signing certificate as a base64 .pfx, instead of Azure
-    default: ''
-  windows-pfx-password:
-    description: The .pfx file's password
-    default: ''
-  evs-account-name:
-    description: castLabs EVS account for Widevine VMP signing
-    default: ''
-  evs-passwd:
-    description: castLabs EVS password; VMP signing is skipped without it
-    default: ''
+  prepare-signing:
+    description: >-
+      'true' for a signed release: no packages, the binaries to sign instead (package.py
+      --prepare-signing); repack packages the signed ones
+    default: 'false'
 outputs:
   packages-sha256:
     description: >-
-      The packages' sha256sum lines, once they are uploaded; empty when they are not. main.yml
-      requires each package it publishes to be the one of this job's line.
+      The packages' sha256sum lines, once they are uploaded; empty when they are not, and with
+      prepare-signing. main.yml requires each package it publishes to be the one of this job's
+      line.
     # outcome, not conclusion: the first upload's conclusion is success even when it failed.
     value: >-
       ${{ (steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success') &&
       steps.hash.outputs.sums || '' }}
+  unsigned-pe-sha256:
+    description: >-
+      With prepare-signing: the digest of the set of binaries to sign (zelium_ci artifact hash),
+      once they are uploaded; empty otherwise. The sign job checks them against it.
+    value: >-
+      ${{ (steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success') &&
+      steps.hash.outputs.binaries || '' }}
 runs:
   using: composite
   steps:
-    - name: Set up the Azure signing runtime
-      if: inputs.azure-client-id != ''
-      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
-      with:
-        dotnet-version: '8.0.x'
-
-    - name: Install the Azure signing client
-      if: inputs.azure-client-id != ''
-      shell: pwsh
-      working-directory: ${{ runner.temp }}
-      run: |
-        $dlib = "$env:RUNNER_TEMP\Microsoft.ArtifactSigning.Client\bin\x64\Azure.CodeSigning.Dlib.dll"
-        python (Join-Path $env:ZELIUM_CI 'zelium_ci') retry --what 'Installing the Azure signing client' `
-          '--' pwsh -NoProfile -NonInteractive -File (Join-Path $env:GITHUB_ACTION_PATH 'signing-client.ps1')
-        if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        "AZURE_SIGNING_DLIB=$dlib" >> $env:GITHUB_ENV
-
-    - name: Write the signing certificate
-      if: inputs.windows-pfx-base64 != ''
-      shell: pwsh
-      env:
-        PFX_BASE64: ${{ inputs.windows-pfx-base64 }}
-      run: |
-        $pfx = Join-Path $env:RUNNER_TEMP 'zelium-signing.pfx'
-        [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
-        "WINDOWS_PFX_PATH=$pfx" >> $env:GITHUB_ENV
-
-    # In the job that signs: every package pinned, with the hashes of its files (requirements.in
-    # says how to write them again), and wheels only, so that installing runs none of their code.
-    - name: Install Python packages
-      shell: pwsh
-      env:
-        EVS_PASSWD: ${{ inputs.evs-passwd }}
-      run: |
-        $name = if ($env:EVS_PASSWD) { 'requirements-evs.txt' } else { 'requirements.txt' }
-        $requirements = Join-Path $env:GITHUB_ACTION_PATH $name
-        python (Join-Path $env:ZELIUM_CI 'zelium_ci') retry --what 'Installing Python packages' `
-          '--' python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
-        exit $LASTEXITCODE
-
+    # A build with fast_archive_compression (a signed release's) is refused unsigned: its
+    # installer archive is compressed again only by repack (zelium_windows/packaging.py).
     - name: Package
-      id: package
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}
       env:
-        AZURE_TENANT_ID: ${{ inputs.azure-tenant-id }}
-        AZURE_CLIENT_ID: ${{ inputs.azure-client-id }}
-        AZURE_CLIENT_SECRET: ${{ inputs.azure-client-secret }}
-        AZURE_SIGNING_ENDPOINT: ${{ inputs.azure-signing-endpoint }}
-        AZURE_SIGNING_ACCOUNT: ${{ inputs.azure-signing-account }}
-        AZURE_SIGNING_CERTIFICATE_NAME: ${{ inputs.azure-signing-certificate-name }}
-        WINDOWS_PFX_PASSWORD: ${{ inputs.windows-pfx-password }}
-        EVS_ACCOUNT_NAME: ${{ inputs.evs-account-name }}
-        EVS_PASSWD: ${{ inputs.evs-passwd }}
         ZELIUM_ARCH: ${{ inputs.arch }}
+        PREPARE_SIGNING: ${{ inputs.prepare-signing }}
       run: |
-        python package.py --arch $env:ZELIUM_ARCH --output-dir helium-windows\build\packages
+        if ($env:PREPARE_SIGNING -eq 'true') {
+          python package.py --arch $env:ZELIUM_ARCH --prepare-signing --output-dir helium-windows\build\unsigned-pe
+        } else {
+          python package.py --arch $env:ZELIUM_ARCH --output-dir helium-windows\build\packages
+        }
         exit $LASTEXITCODE
 
     # The sha256sum lines of the installer, the mini installer and the zip, which main.yml checks
-    # every package it attests and publishes against: a job output, which no other job and no
-    # artifact can change.
+    # every package it attests and publishes against; or the digest of the set of binaries, which
+    # the sign job checks them against: a job output, which no other job and no artifact can change.
     - name: Hash the packages
       id: hash
       shell: pwsh
-      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build\packages
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      env:
+        PREPARE_SIGNING: ${{ inputs.prepare-signing }}
       run: |
+        $ci = Join-Path $env:ZELIUM_CI 'zelium_ci'
+        if ($env:PREPARE_SIGNING -eq 'true') {
+          python $ci artifact hash unsigned-pe --output binaries
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          exit 0
+        }
+        Set-Location packages
         $files = @(Get-ChildItem -File -Filter 'zelium_*' | Where-Object Extension -in '.exe', '.zip' |
           Sort-Object Name | ForEach-Object Name)
         if ($files.Count -ne 3) { throw "Expected 3 packages, found: $($files -join ', ')" }
         $sums = Join-Path $env:RUNNER_TEMP 'zelium-packages.sha256'
-        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact hash @files --base . --manifest-file $sums
+        python $ci artifact hash @files --base . --manifest-file $sums
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         Get-Content $sums | Write-Host
         $delimiter = "EOF_$([guid]::NewGuid().ToString('N'))"
         "sums<<$delimiter" >> $env:GITHUB_OUTPUT
         Get-Content $sums >> $env:GITHUB_OUTPUT
         $delimiter >> $env:GITHUB_OUTPUT
-
-    - name: Remove the signing certificate
-      if: always() && inputs.windows-pfx-base64 != ''
-      shell: pwsh
-      run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'zelium-signing.pfx')
 
     # An upload that fails after an hour of packaging would cost the whole chain's build; once
     # more, as the stage action does for the tree.
@@ -140,23 +86,31 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: zelium-windows-${{ inputs.arch }}
-        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\packages
+        name: >-
+          ${{ inputs.prepare-signing == 'true' && format('zelium-unsigned-pe-{0}', inputs.arch)
+          || format('zelium-windows-{0}', inputs.arch) }}
+        path: >-
+          ${{ env.ZELIUM_ROOT }}\helium-windows\build\${{ inputs.prepare-signing == 'true' &&
+          'unsigned-pe' || 'packages' }}
         if-no-files-found: error
-        retention-days: 7
+        retention-days: ${{ inputs.prepare-signing == 'true' && 1 || 7 }}
         compression-level: 0
         overwrite: true
 
-    # The last step, as in the stage action: packages-sha256 is read from the two uploads, so that
+    # The last step, as in the stage action: the outputs are read from the two uploads, so that
     # no step after them (and no pwsh the runner might not find) can fail a job that uploaded.
     - name: Upload the packages again
       id: upload-retry
       if: steps.upload.outcome == 'failure'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: zelium-windows-${{ inputs.arch }}
-        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\packages
+        name: >-
+          ${{ inputs.prepare-signing == 'true' && format('zelium-unsigned-pe-{0}', inputs.arch)
+          || format('zelium-windows-{0}', inputs.arch) }}
+        path: >-
+          ${{ env.ZELIUM_ROOT }}\helium-windows\build\${{ inputs.prepare-signing == 'true' &&
+          'unsigned-pe' || 'packages' }}
         if-no-files-found: error
-        retention-days: 7
+        retention-days: ${{ inputs.prepare-signing == 'true' && 1 || 7 }}
         compression-level: 0
         overwrite: true

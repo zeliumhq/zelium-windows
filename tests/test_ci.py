@@ -23,6 +23,7 @@ from zelium_windows import CI_DIR  # noqa: E402
 
 HAS_CI = (CI_DIR / 'zelium_ci' / '__main__.py').is_file()
 if HAS_CI:
+    from zelium_ci import cache  # noqa: E402
     from zelium_windows import ci, profiles  # noqa: E402
 
 HOUR = 3600
@@ -83,7 +84,8 @@ class FinishTest(unittest.TestCase):
                 mock.patch.object(ci.thinlto_cache, 'pack',
                                   side_effect=lambda *args: calls.append(('pack',)) or {'sha256': SHA}), \
                 mock.patch.object(ci.thinlto_check, 'aside',
-                                  side_effect=lambda *args: calls.append(('aside',))), \
+                                  side_effect=lambda *args, **kwargs: calls.append(('aside',))
+                                  ) as aside, \
                 mock.patch.object(ci.thinlto_check, 'put_back',
                                   side_effect=lambda *args: calls.append(('put-back',))), \
                 mock.patch.object(ci.thinlto_check, 'verdict',
@@ -92,6 +94,7 @@ class FinishTest(unittest.TestCase):
                 mock.patch('builtins.print'), tempfile.TemporaryDirectory() as temp:
             finished = ci.finish(Path(temp) / 'out', Path(temp) / 'check', fake_rebuild,
                                  settings=ci.Settings(**values), now=lambda: elapsed)
+        self.aside_calls = aside.call_args_list
         return finished, reported, calls
 
     def test_cold_link_packs_and_packages_here(self):
@@ -100,7 +103,7 @@ class FinishTest(unittest.TestCase):
         self.assertEqual(calls, [('pack',)])
         self.assertEqual(reported, {'finished': 'true', 'package-here': 'true',
                                     'thinlto-required': 'false', 'thinlto-verdict': '',
-                                    'thinlto-link-base': 'cold', 'thinlto-packed': 'true'})
+                                    'thinlto-packed': 'true'})
 
     def test_restored_and_checked_here(self):
         finished, reported, calls = self.finish(base=SHA)
@@ -108,8 +111,24 @@ class FinishTest(unittest.TestCase):
         self.assertEqual(calls, [('pack',), ('aside',), ('rebuild', 4 * HOUR), ('verdict',)])
         self.assertEqual(reported['thinlto-required'], 'true')
         self.assertEqual(reported['thinlto-verdict'], 'identical')
-        self.assertEqual(reported['thinlto-link-base'], SHA)
         self.assertEqual(reported['package-here'], 'true')
+
+    def test_reports_no_link_base(self):
+        """What the link started from is `cache run`'s finding: the build never reports it"""
+        _, reported, _ = self.finish(base=SHA)
+        self.assertNotIn('thinlto-link-base', reported)
+        self.assertEqual(set(reported), set(ci.OUTPUTS))
+        self.assertFalse(set(ci.OUTPUTS) & cache.RESERVED_OUTPUTS)
+
+    def test_the_check_compares_every_binary(self):
+        """A tree that lacks one of the binaries is not checked (thinlto aside --require-all),
+        among them the update helper and the WER module"""
+        self.finish(base=SHA)
+        (args, kwargs), = self.aside_calls
+        self.assertTrue(kwargs.get('require_all'))
+        self.assertIn('helium_update_helper.exe', args[2])
+        self.assertIn('chrome_wer.dll', args[2])
+        self.assertEqual(args[3], ('mini_installer.exe',))
 
     def test_restored_without_the_time_leaves_both_to_the_package_job(self):
         finished, reported, calls = self.finish(base=SHA, elapsed=4 * HOUR)
@@ -141,7 +160,7 @@ class FinishTest(unittest.TestCase):
     def test_without_a_slot(self):
         _, reported, calls = self.finish(slot='')
         self.assertEqual(calls, [])
-        self.assertEqual(reported['thinlto-link-base'], '')
+        self.assertNotIn('thinlto-link-base', reported)
         self.assertEqual(reported['package-here'], 'true')
 
     def test_a_link_without_the_cache_that_does_not_finish(self):
@@ -195,6 +214,25 @@ class ProfilesTest(unittest.TestCase):
 
     def test_profiles(self):
         self.assertEqual(profiles.PROFILES, ('official', 'fast'))
+
+    def windows_args(self, profile, signing):
+        helium = 'is_official_build=true\ntarget_cpu="x64"\n'
+        environ = {'SIGNING': signing} if signing is not None else {}
+        with mock.patch('scripts.gn.args', return_value=helium), \
+                mock.patch.object(profiles.pgo, 'official_args', return_value={}), \
+                mock.patch.dict(os.environ, environ), mock.patch('builtins.print'):
+            if signing is None:
+                os.environ.pop('SIGNING', None)
+            return profiles.merge(profiles.windows_args(False, profile)).splitlines()
+
+    def test_a_signed_release_compresses_its_own_installer_archive_fast(self):
+        """Its installer archive is made again from the signed binaries with full compression
+        (zelium_windows/packaging.py, repack), so the build's own may be fast"""
+        self.assertIn('fast_archive_compression=true', self.windows_args('official', 'true'))
+        for profile, signing in (('official', 'false'), ('official', None), ('fast', 'true')):
+            with self.subTest(profile=profile, signing=signing):
+                self.assertFalse([line for line in self.windows_args(profile, signing)
+                                  if line.startswith('fast_archive_compression')])
 
 
 if __name__ == '__main__':

@@ -29,7 +29,9 @@ jobs:
           --pins '.github/workflows/*.yml' --pins '.github/actions/*/action.yml'
 
       - name: Compile the Python scripts
-        run: python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py tests/*.py
+        run: >-
+          python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py tests/*.py
+          .github/actions/*/*.py
 
       - name: Python tests
         run: python3 -m unittest discover -s tests

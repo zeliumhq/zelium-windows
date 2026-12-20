@@ -1,0 +1,140 @@
+name: Repack Zelium
+description: >-
+  Make the packages of a signed release's signed binaries: unpack the tree the last stage handed on
+  (checked against tree-sha256), stage its build outputs again, put each signed binary (signed-pe,
+  which the job checked against the sign job's digest) in place of the unsigned one of its digest
+  and name, and make the installer, the mini installer and the portable zip, with the installer
+  archive compressed in full; the installers are not signed yet. Uploads exactly the three
+  packages as zelium-repacked-<arch> for the sign-installers job. It runs the build's code and
+  gets no signing credential. The contract of build-steps.yml (zelium's ci/zelium_ci/chain.py);
+  expects prepare-environment's ZELIUM_ROOT and ZELIUM_CI.
+inputs:
+  arch:
+    description: x64 or arm64
+    required: true
+  signed-pe:
+    description: >-
+      The sign job's binaries, checked: a directory of the job's workspace, <SHA-256 of the
+      unsigned file>/<name> and the VMP signatures under vmp/
+    required: true
+  tree-sha256:
+    description: The SHA-256 of the tree (artifact zelium-tree-<arch>) that the last stage reported
+    required: true
+outputs:
+  repacked-sha256:
+    description: >-
+      The digest of the set of packages (zelium_ci artifact hash), once they are uploaded; empty
+      when they are not. sign-installers checks them against it.
+    # outcome, not conclusion: the first upload's conclusion is success even when it failed.
+    value: >-
+      ${{ (steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success') &&
+      steps.hash.outputs.sha256 || '' }}
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: pwsh
+      env:
+        TREE_SHA256: ${{ inputs.tree-sha256 }}
+      run: |
+        if ($env:TREE_SHA256 -notmatch '^[0-9a-f]{64}$') { throw 'No tree to repack: tree-sha256 is not a SHA-256' }
+
+    # As the stage action downloads it: once more a minute after a failure.
+    - name: Download the tree
+      id: download
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+
+    - name: Wait before downloading the tree again
+      if: steps.download.outcome == 'failure'
+      shell: pwsh
+      run: Start-Sleep -Seconds 60
+
+    - name: Download the tree again
+      if: steps.download.outcome == 'failure'
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: zelium-tree-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+
+    # The tree the last stage reported as a job output, which no other job can set.
+    - name: Check the tree
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      env:
+        TREE_SHA256: ${{ inputs.tree-sha256 }}
+      run: |
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact verify tree.zip --expected-sha256 $env:TREE_SHA256
+        if ($LASTEXITCODE) { throw "tree.zip is not the tree the last stage handed on: $LASTEXITCODE" }
+
+    - name: Unpack the tree
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      env:
+        PYTHONPATH: ${{ env.ZELIUM_ROOT }}
+      run: |
+        python -m zelium_windows.tree unpack tree.zip --jobs 4
+        if ($LASTEXITCODE) { throw "Could not unpack the tree: $LASTEXITCODE" }
+        Remove-Item tree.zip
+
+    # pywin32 for the mini installer's resources: pinned with the hashes of its files
+    # (requirements-pywin32.in says how to write them again), and wheels only, so that installing
+    # runs none of their code.
+    - name: Install Python packages
+      shell: pwsh
+      run: |
+        $requirements = Join-Path $env:GITHUB_ACTION_PATH 'requirements-pywin32.txt'
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') retry --what 'Installing Python packages' `
+          '--' python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
+        exit $LASTEXITCODE
+
+    # Every binary of the build must have its signed file, and every signed file must be used
+    # (zelium_windows/packaging.py, repack); the packages are checked to hold exactly them.
+    - name: Repack
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}
+      env:
+        ZELIUM_ARCH: ${{ inputs.arch }}
+        SIGNED_PE: ${{ inputs.signed-pe }}
+      run: |
+        $signed = [IO.Path]::GetFullPath($env:SIGNED_PE, $env:GITHUB_WORKSPACE)
+        python package.py --arch $env:ZELIUM_ARCH --repack $signed --output-dir helium-windows\build\repacked
+        exit $LASTEXITCODE
+
+    # The digest sign-installers checks the packages against: a job output, which no other job
+    # and no artifact can change.
+    - name: Hash the packages
+      id: hash
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      run: |
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact hash repacked --output sha256
+        if ($LASTEXITCODE) { throw "Could not hash the packages: $LASTEXITCODE" }
+
+    - name: Upload the packages
+      id: upload
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: zelium-repacked-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\repacked
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+        overwrite: true
+
+    # The last step, as in the stage and package actions.
+    - name: Upload the packages again
+      id: upload-retry
+      if: steps.upload.outcome == 'failure'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: zelium-repacked-${{ inputs.arch }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\repacked
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+        overwrite: true
