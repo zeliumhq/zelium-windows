@@ -1,34 +1,37 @@
 name: Build stage
 description: >-
-  Unpack the previous stage's tree if it saved one, build until the job's time is nearly up, and
-  save the tree for the next job unless the build finished with time left to package it here.
+  Unpack the tree the stage before handed on (checked against its SHA-256), build under zelium's
+  `cache run` until the job's time is nearly up, and hand the tree on unless this job packages.
+  The contract of build-steps.yml (zelium's ci/zelium_ci/chain.py); zelium's CI package is the one
+  ZELIUM_CI names (prepare-environment).
 inputs:
   arch:
     description: x64 or arm64
     required: true
   profile:
-    description: official or fast (see zelium_windows/gn_args.py)
+    description: official or fast (see zelium_windows/profiles.py)
     required: true
-  restore:
-    description: Unpack the tree a previous stage saved
-    required: true
+  tree-sha256:
+    description: >-
+      The SHA-256 of the tree (artifact zelium-tree-<arch>) that the stage before reported; empty
+      in the first stage, which prepares the sources
+    default: ''
   save-tree:
-    description: Save the tree for a later job when this one does not package
-    default: 'true'
-  package-here:
-    description: Package in this job when the build finishes with time to spare
+    description: Hand the tree on when this job does not package
     default: 'true'
   job-minutes:
     description: The job's timeout-minutes, which the build's own deadline is derived from
     required: true
+  manifest-artifact:
+    description: >-
+      The artifact the stage's cache manifest goes to, for the cache-N job that signs and
+      publishes it; empty for none
+    default: ''
   cache:
     description: >-
       zelium's remote cache through reapi-trust-proxy: off, read, or write (main's own builds;
       the stage saves a manifest of what it built, which the cache-N job signs and publishes)
     default: 'off'
-  cache-proxy-sha256:
-    description: Expected SHA-256 of reapi-trust-proxy.exe built by main.yml's cache job
-    default: ''
   cache-endpoint:
     description: The cache server, grpcs://host:port (secret ZELIUM_CACHE_ENDPOINT)
     default: ''
@@ -48,8 +51,8 @@ inputs:
     default: ''
   thinlto-check:
     description: >-
-      'true' to compare a restored ThinLTO link with a fresh one before packaging,
-      in the finishing stage if time permits or in the package job.
+      'true' when the plan (build-steps.yml's setup job) compares a link that started from a
+      restored ThinLTO cache with one without it, in the job that packages
     default: 'false'
   repro-slot:
     description: >-
@@ -57,40 +60,54 @@ inputs:
       cache is read-only, from this slot and the warm-up manifests under it, and there is no
       ThinLTO cache
     default: ''
+  package-allowed:
+    description: "'false' leaves the packaging to build-steps.yml's package job (a signed release)"
+    default: 'true'
 outputs:
   finished:
-    description: The build is complete
-    # A failed comparison script can leave the binary and the tree out of sync.
-    value: ${{ steps.thinlto-check.outcome == 'failure' && 'false' || steps.build.outputs.finished }}
+    description: "'true' when the build is complete, else 'false'"
+    value: >-
+      ${{ steps.build.outputs.build-status == '0' && steps.build.outputs.finished == 'true'
+      && 'true' || 'false' }}
   package-here:
-    description: The build finished early enough to package in this job
-    value: ${{ steps.build.outputs.package-here }}
-  tree-saved:
-    description: The tree is saved as the artifact zelium-tree-<arch> for the next job
-    # outcome, not conclusion: the first upload's conclusion is success even when it failed.
-    value: ${{ steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success' }}
-  manifest:
-    description: The stage's cache manifest is saved as the artifact zelium-cache-manifest-<arch>
-    value: ${{ steps.manifest.outcome == 'success' }}
-  thinlto:
+    description: "'true' when this job packages (the package action is next)"
+    value: >-
+      ${{ steps.build.outputs.build-status == '0' && steps.build.outputs.finished == 'true'
+      && steps.build.outputs.package-here == 'true' && inputs.package-allowed == 'true'
+      && 'true' || 'false' }}
+  tree-sha256:
     description: >-
-      The linker's ThinLTO cache that this build used is saved as the artifact zelium-thinlto-<arch>
-      for build-steps.yml's thinlto job
-    value: ${{ steps.thinlto-upload.outcome == 'success' }}
-  thinlto-sha256:
-    description: The SHA-256 of that archive
-    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.sha256 || '' }}
-  thinlto-base:
-    description: The SHA-256 of the archive the build restored and linked with, else 'cold'
-    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.base || '' }}
+      The SHA-256 of the tree handed on as the artifact zelium-tree-<arch>; empty when none was
+    # outcome, not conclusion: the first upload's conclusion is success even when it failed.
+    value: >-
+      ${{ (steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success')
+      && steps.tree-hash.outputs.sha256 || '' }}
+  manifest-sha256:
+    description: >-
+      The SHA-256 of the cache manifest saved as the artifact manifest-artifact names; empty when
+      none was
+    value: ${{ steps.manifest.outcome == 'success' && steps.build.outputs.manifest-sha256 || '' }}
   thinlto-check:
-    description: "'true' when this stage used an archive selected for comparison"
-    value: ${{ steps.build.outputs.thinlto-check || '' }}
+    description: "'true' when the link started from a restored ThinLTO cache that this run checks"
+    value: ${{ steps.build.outputs.thinlto-required == 'true' && 'true' || 'false' }}
+  thinlto-sha256:
+    description: >-
+      The SHA-256 of the ThinLTO cache archive saved as the artifact zelium-thinlto-<arch> for
+      build-steps.yml's thinlto job; empty when none was
+    value: >-
+      ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto-hash.outputs.sha256 || '' }}
+  thinlto-base:
+    description: >-
+      Of a finished build that has a ThinLTO cache slot: cold, or the SHA-256 of the archive the
+      link restored
+    value: >-
+      ${{ steps.build.outputs.build-status == '0' && steps.build.outputs.finished == 'true'
+      && steps.build.outputs.thinlto-link-base || '' }}
   thinlto-verdict:
     description: >-
-      The comparison in the job that packages: identical, differ, or incomplete (the link without the cache did
-      not finish); empty when it did not check
-    value: ${{ steps.thinlto-check.outputs.result }}
+      The comparison in this job: identical, differ, or incomplete (the link without the cache did
+      not finish); empty when it did not compare
+    value: ${{ steps.build.outputs.build-status == '0' && steps.build.outputs.thinlto-verdict || '' }}
 runs:
   using: composite
   steps:
@@ -220,7 +237,7 @@ runs:
     # one more try a minute later, which overwrites what the first one left.
     - name: Download the tree
       id: download
-      if: inputs.restore == 'true'
+      if: inputs.tree-sha256 != ''
       continue-on-error: true
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
@@ -228,20 +245,32 @@ runs:
         path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
 
     - name: Wait before downloading the tree again
-      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
+      if: inputs.tree-sha256 != '' && steps.download.outcome == 'failure'
       shell: pwsh
       run: Start-Sleep -Seconds 60
 
     - name: Download the tree again
-      if: inputs.restore == 'true' && steps.download.outcome == 'failure'
+      if: inputs.tree-sha256 != '' && steps.download.outcome == 'failure'
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
         name: zelium-tree-${{ inputs.arch }}
         path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
 
+    # The tree the stage before reported as a job output, which no other job can set: an artifact
+    # of this run that anything else replaced is not unpacked.
+    - name: Check the tree
+      if: inputs.tree-sha256 != ''
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      env:
+        TREE_SHA256: ${{ inputs.tree-sha256 }}
+      run: |
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact verify tree.zip --expected-sha256 $env:TREE_SHA256
+        if ($LASTEXITCODE) { throw "tree.zip is not the tree the stage before handed on: $LASTEXITCODE" }
+
     # Then checks that the files kept their mtimes (see Pack the tree), which siso builds on.
     - name: Unpack the tree
-      if: inputs.restore == 'true'
+      if: inputs.tree-sha256 != ''
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
       env:
@@ -258,240 +287,113 @@ runs:
         python -m zelium_windows.tree check src
         if ($LASTEXITCODE) { throw 'The tree lost its file times on the way (see above)' }
 
-    # zelium's remote cache: reapi-trust-proxy (built from zeliumhq/zelium main by main.yml's cache
-    # job) between siso and the cache server, which it treats as untrusted storage. See
-    # remote-cache.ps1 and zelium_windows/remote_cache.py.
-    - name: Download the cache proxy
-      if: inputs.cache != 'off'
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+    # For reapi-trust-proxy, which `cache run` builds from zelium's CI package (ZELIUM_CI_ROOT).
+    - name: Set up Go
+      if: inputs.cache != 'off' && inputs.cache-endpoint != ''
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        name: reapi-trust-proxy
-        path: ${{ runner.temp }}\zelium-cache\bin
+        go-version-file: ${{ env.ZELIUM_CI_ROOT }}\tools\reapi-trust-proxy\go.mod
+        cache: false
 
-    # With the linker's ThinLTO cache (README.md, "ThinLTO cache"; official x64 builds), the first
-    # stage also fetches the one main's last build published for this slot, which build.py
-    # unpacks once it has configured the tree; the tree carries it to the stages after it.
-    - name: Start the cache proxy
-      id: cache-start
-      if: inputs.cache != 'off'
-      shell: pwsh
-      env:
-        GH_TOKEN: ${{ github.token }}
-        CACHE_MODE: ${{ inputs.repro-slot != '' && 'read' || inputs.cache }}
-        CACHE_SLOT: ${{ inputs.repro-slot || format('win-{0}-{1}', inputs.arch, inputs.profile) }}
-        CACHE_PROXY_SHA256: ${{ inputs.cache-proxy-sha256 }}
-        CACHE_WARM_KEY: ${{ inputs.cache-warm-key }}
-        THINLTO_OUT: >-
-          ${{ inputs.arch == 'x64' && inputs.profile == 'official' && inputs.restore != 'true'
-          && env.COLD_LINK == 'false' && inputs.repro-slot == ''
-          && format('{0}\zelium-thinlto\restore.tar.zst', runner.temp) || '' }}
-        ZELIUM_CACHE_ENDPOINT: ${{ inputs.cache-endpoint }}
-        ZELIUM_CACHE_CA_CERT: ${{ inputs.cache-ca-cert }}
-        ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.cache-client-cert }}
-        ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.cache-client-key }}
-      run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
-        Start-ReapiProxy $env:CACHE_MODE $env:CACHE_SLOT $BuildSigner $env:CACHE_WARM_KEY $env:THINLTO_OUT
-        exit 0
-
-    # The proxy reads them when it starts and the step above removes them then; this is for a
-    # start that failed.
-    - name: Remove the cache credentials
-      if: always() && inputs.cache != 'off'
-      shell: pwsh
-      run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
-        Remove-CacheCredentials
-
-    # The proxy must outlive the step that started it, which the runner's cleanup after a step
-    # once killed (see detached-process.cs). Should it not have, the stage fails here, and not ten
-    # minutes into the build, when siso first connects.
-    - name: Check the cache proxy
-      if: steps.cache-start.outcome == 'success'
-      shell: pwsh
-      run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
-        Assert-ProxyServing
-
+    # zelium's remote cache (README.md, "Remote cache"): `cache run` of zelium's CI package checks
+    # the settings, builds reapi-trust-proxy, pulls and verifies the slot's manifest (and the
+    # warm-up's, and in the first stage of an official x64 build the slot's ThinLTO cache), starts
+    # the proxy, and runs build.py as untrusted code: without the job's tokens, the cache's
+    # credentials and the runner's file commands, with the proxy's address in SISO_REAPI_ADDRESS
+    # (which helium-windows builds for a remote cache with) and the mode in ZELIUM_REMOTE_CACHE.
+    # build.py reports the outputs below in ZELIUM_CHILD_OUTPUT (zelium_windows/ci.py). Then the
+    # proxy is stopped, and the manifest of what this stage stored is handed to the cache-N job
+    # only when the proxy found every blob it served intact. Exit 42 is build.py's "out of time".
     - name: Build
       id: build
       shell: pwsh
       working-directory: ${{ env.ZELIUM_ROOT }}
       env:
+        GH_TOKEN: ${{ github.token }}
         ZELIUM_ARCH: ${{ inputs.arch }}
         ZELIUM_PROFILE: ${{ inputs.profile }}
-        ZELIUM_PACKAGE_HERE: ${{ inputs.package-here }}
         ZELIUM_JOB_MINUTES: ${{ inputs.job-minutes }}
-        # Empty without the cache. helium-windows builds for NativeLink when the address is set;
-        # ZELIUM_REMOTE_CACHE makes that a cache with every step run here.
-        SISO_REAPI_ADDRESS: ${{ steps.cache-start.outputs.address }}
-        ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode }}
-        # The linker's ThinLTO cache (zelium_windows/thinlto.py): the archive the step above
-        # verified, for build.py to unpack; marked in each stage of a build that publishes it.
+        CACHE_MODE: ${{ inputs.repro-slot != '' && inputs.cache != 'off' && 'read' || inputs.cache }}
+        CACHE_SLOT: ${{ inputs.repro-slot || format('win-{0}-{1}', inputs.arch, inputs.profile) }}
+        CACHE_WARM_KEY: ${{ inputs.cache-warm-key }}
+        TREE_SHA256: ${{ inputs.tree-sha256 }}
+        ZELIUM_CACHE_ENDPOINT: ${{ inputs.cache-endpoint }}
+        ZELIUM_CACHE_CA_CERT: ${{ inputs.cache-ca-cert }}
+        ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.cache-client-cert }}
+        ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.cache-client-key }}
+        # The linker's ThinLTO cache (README.md, "ThinLTO cache"), of official x64 builds with the
+        # remote cache: the first stage restores the archive `cache run` verified, every stage of
+        # a build that writes the cache marks the entries it uses, and the stage that finishes
+        # packs them for build-steps.yml's thinlto job, and compares when it packages.
         ZELIUM_THINLTO_SLOT: >-
-          ${{ inputs.arch == 'x64' && inputs.profile == 'official' && steps.cache-start.outputs.mode != ''
-          && inputs.repro-slot == ''
-          && format('win-{0}-{1}.thinlto', inputs.arch, inputs.profile) || '' }}
-        ZELIUM_THINLTO_ARCHIVE: >-
-          ${{ steps.cache-start.outputs.thinlto == 'verified'
-          && format('{0}\zelium-thinlto\restore.tar.zst', runner.temp) || '' }}
-        ZELIUM_THINLTO_SHA256: ${{ steps.cache-start.outputs.thinlto-sha256 }}
-        ZELIUM_THINLTO_MARK: ${{ steps.cache-start.outputs.mode == 'write' }}
+          ${{ inputs.arch == 'x64' && inputs.profile == 'official' && inputs.cache != 'off'
+          && inputs.repro-slot == '' && format('win-{0}-{1}.thinlto', inputs.arch, inputs.profile)
+          || '' }}
+        ZELIUM_THINLTO_ARCHIVE: ${{ runner.temp }}\zelium-thinlto\restore.tar.zst
+        ZELIUM_THINLTO_PACK: ${{ runner.temp }}\zelium-thinlto\thinlto-${{ inputs.arch }}.tar.zst
         ZELIUM_THINLTO_CHECK: ${{ inputs.thinlto-check }}
+        ZELIUM_PACKAGE_ALLOWED: ${{ inputs.package-allowed }}
       run: |
-        $started = [long]$env:ZELIUM_JOB_STARTED_AT
-        $jobSeconds = [long]$env:ZELIUM_JOB_MINUTES * 60
-        # Leave 45 minutes to stop siso (seconds; 5 minutes at most, see zelium_windows/stage.py),
-        # pack the tree and upload it, twice if need be. On a 4-core windows-2025 a third of a
-        # build, 26 GB, packed into 4.7 GB in 5 minutes and uploaded in under one; a whole
-        # official tree should take some 15 minutes, which leaves the rest as margin.
-        if (-not $env:ZELIUM_STAGE_SECONDS) { $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 45 * 60 }
-
-        $buildArgs = @('build.py', '--ci', $started, '--profile', $env:ZELIUM_PROFILE)
-        if ($env:ZELIUM_ARCH -eq 'arm64') { $buildArgs += '--arm' }
-        python @buildArgs
-        $code = $LASTEXITCODE
-        if ($code -ne 0 -and $code -ne 42) { throw "build.py failed: $code" }
-
-        $finished = $code -eq 0
-        $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $started
-        $base = Join-Path $env:ZELIUM_ROOT 'helium-windows\build\src\out\Default\zelium-thinlto-base'
-        $restored = $env:ZELIUM_THINLTO_SLOT -and (Test-Path -LiteralPath $base -PathType Leaf) -and
-          ((Get-Content -LiteralPath $base -TotalCount 1) -match '^restored [0-9a-f]{64}$')
-        if ($restored) { 'thinlto-restored=true' >> $env:GITHUB_OUTPUT }
-        $checkRequired = $finished -and $restored -and $env:ZELIUM_THINLTO_MARK -eq 'true' -and
-          $env:ZELIUM_THINLTO_CHECK -eq 'true'
-        if ($checkRequired) { 'thinlto-check=true' >> $env:GITHUB_OUTPUT }
-        # The comparison reserves the last 120 minutes for recovery and packaging.
-        # Give the fresh link at least 90 minutes before that deadline. Otherwise
-        # hand the original link and cache to Package on a fresh runner.
-        $reserveMinutes = if ($checkRequired) { 210 } else { 75 }
-        $packageHere = $finished -and $env:ZELIUM_PACKAGE_HERE -eq 'true' -and
-          $elapsed -lt $jobSeconds - $reserveMinutes * 60
-        "finished=$("$finished".ToLower())" >> $env:GITHUB_OUTPUT
-        "package-here=$("$packageHere".ToLower())" >> $env:GITHUB_OUTPUT
-        Write-Host "finished: $finished, package here: $packageHere, ThinLTO cache check required: $checkRequired, $([math]::Round($elapsed / 60)) minutes into the job"
-        # $LASTEXITCODE still holds build.py's 42, which the runner's closing `exit $LASTEXITCODE`
-        # would turn into a failed step, skipping the packing below.
-        exit 0
-
-    # Snapshot the entries the original link used before the comparison moves
-    # them aside. Upload only after the proxy has finished checking CAS reads.
-    - name: Pack the ThinLTO cache
-      id: thinlto
-      if: >-
-        steps.cache-start.outputs.mode == 'write' && inputs.arch == 'x64' &&
-        inputs.profile == 'official' && steps.build.outputs.finished == 'true' &&
-        (steps.build.outputs.thinlto-restored != 'true' || steps.build.outputs.thinlto-check == 'true')
-      continue-on-error: true
-      shell: pwsh
-      working-directory: ${{ env.ZELIUM_ROOT }}
-      env:
-        ARCH: ${{ inputs.arch }}
-        SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}.thinlto
-      run: |
-        $archive = Join-Path $env:RUNNER_TEMP "zelium-thinlto\thinlto-$env:ARCH.tar.zst"
-        python zelium_windows\thinlto.py pack helium-windows\build\src\out\Default $archive $env:SLOT
-        if ($LASTEXITCODE) { throw "Could not pack the ThinLTO cache: $LASTEXITCODE" }
-
-    # Only the job that packages runs the comparison. Link chrome.dll again with
-    # an empty cache and compare the binary and all newly written entries with
-    # the originals. A mismatch resets the cache slot and blocks releases.
-    # A timeout restores the original build and also blocks releases.
-    - name: Check the ThinLTO cache
-      id: thinlto-check
-      if: >-
-        (inputs.save-tree == 'false' || steps.build.outputs.package-here == 'true') &&
-        inputs.thinlto-check == 'true' &&
-        inputs.arch == 'x64' && inputs.profile == 'official' && steps.build.outputs.finished == 'true'
-      continue-on-error: true
-      shell: pwsh
-      working-directory: ${{ env.ZELIUM_ROOT }}
-      env:
-        ZELIUM_ARCH: ${{ inputs.arch }}
-        ZELIUM_PROFILE: ${{ inputs.profile }}
-        ZELIUM_JOB_MINUTES: ${{ inputs.job-minutes }}
-        SISO_REAPI_ADDRESS: ${{ steps.cache-start.outputs.address }}
-        ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode && 'read' || '' }}
-      run: |
-        $out = Join-Path $env:ZELIUM_ROOT 'helium-windows\build\src\out\Default'
-        $jobSeconds = [long]$env:ZELIUM_JOB_MINUTES * 60
-        $base = Join-Path $out 'zelium-thinlto-base'
-        if (-not (Test-Path -LiteralPath $base -PathType Leaf) -or
-            (Get-Content -LiteralPath $base -TotalCount 1) -notmatch '^restored [0-9a-f]{64}$') {
-          Write-Host 'This build linked without a restored ThinLTO cache: nothing to check'
-          exit 0
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP 'zelium-thinlto')
+        $run = @(
+          'cache', 'run', '--platform', 'windows', '--mode', $env:CACHE_MODE, '--slot', $env:CACHE_SLOT,
+          '--ok-status', '0,42', '--address-env', 'SISO_REAPI_ADDRESS', '--mode-env', 'ZELIUM_REMOTE_CACHE',
+          '--manifest-out', (Join-Path $env:RUNNER_TEMP 'zelium-cache-manifest\ac.new.zst'),
+          '--cwd', $env:ZELIUM_ROOT
+        )
+        foreach ($name in 'finished', 'package-here', 'thinlto-required', 'thinlto-verdict',
+            'thinlto-link-base', 'thinlto-packed') {
+          $run += @('--forward-output', $name)
         }
-        $check = Join-Path $env:ZELIUM_ROOT 'thinlto-check'
-        python zelium_windows\thinlto.py aside $out $check
-        if ($LASTEXITCODE) { throw "Could not set the ThinLTO cache aside: $LASTEXITCODE" }
-        $started = [long]$env:ZELIUM_JOB_STARTED_AT
-        # The rest of the job, but for the 2 hours that putting the build back (a link with the
-        # cache) and packaging take.
-        $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 120 * 60
-        $linkStarted = Get-Date
-        python build.py --ci $started --profile $env:ZELIUM_PROFILE
-        $code = $LASTEXITCODE
-        $minutes = [math]::Round(((Get-Date) - $linkStarted).TotalMinutes)
-        if ($code -ne 0) {
-          # Out of time (42) or failed: the build as it was, with the cache it linked with, and
-          # everything built from chrome.dll built again from it (siso relinks it when its state
-          # holds the link without the cache). With the rest of the job but packaging's hour; a
-          # build that cannot finish leaves the job to fail at Check that the build is complete,
-          # and never packages a tree of mixed links.
-          "result=incomplete" >> $env:GITHUB_OUTPUT
-          Write-Host "::warning title=ThinLTO cache::The link without the cache did not finish ($code after $minutes minutes); the cache is not checked, and not published"
-          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "ThinLTO cache check: **incomplete** (build.py exited with $code after $minutes minutes)`n"
-          python zelium_windows\thinlto.py put-back $check $out
-          if ($LASTEXITCODE) { throw 'Could not put the build back' }
-          $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 60 * 60
-          python build.py --ci $started --profile $env:ZELIUM_PROFILE
-          if ($LASTEXITCODE) { throw "Could not build again after the check: $LASTEXITCODE" }
-          exit 0
+        if ($env:CACHE_WARM_KEY) { $run += @('--warm-key', $env:CACHE_WARM_KEY) }
+        # Only the first stage restores the ThinLTO cache; the tree carries it on. A cold link
+        # (COLD_LINK, build-steps.yml) never does.
+        if ($env:ZELIUM_THINLTO_SLOT -and -not $env:TREE_SHA256 -and $env:COLD_LINK -ne 'true') {
+          $run += @('--thinlto-out', $env:ZELIUM_THINLTO_ARCHIVE)
         }
-        $verdict = @(python zelium_windows\thinlto.py verdict $check $out)
-        $verdictCode = $LASTEXITCODE
-        $verdict | Write-Host
-        $result = ($verdict | Where-Object { $_ -match '^result=' } | Select-Object -Last 1) -replace '^result=', ''
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $check
-        if ($verdictCode -or $result -notin @('identical', 'differ')) { throw "The verdict failed: $verdictCode" }
-        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "ThinLTO cache check: **$result** ($minutes minutes to link without the cache; the packages come from that link)`n"
-        if ($result -eq 'differ') {
-          Write-Host '::warning title=ThinLTO cache::The link with the restored cache gave other bytes than one without it; the slot is reset, and the packages come from the link without it'
-        }
+        $build = @('python', 'build.py', '--ci', $env:ZELIUM_JOB_STARTED_AT, '--profile', $env:ZELIUM_PROFILE)
+        if ($env:ZELIUM_ARCH -eq 'arm64') { $build += '--arm' }
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') @run '--' @build
+        if ($LASTEXITCODE) { throw "The build failed: $LASTEXITCODE" }
 
-    # Also after a failed build, so that the proxy's summary and a tampering check are shown. It
-    # fails the job when the cache server sent a blob that did not match its digest.
-    - name: Stop the cache proxy
-      id: cache-stop
-      if: always() && steps.cache-start.outcome != 'skipped'
+    # build.py runs without the step summary and its workflow commands are not acted on: the
+    # comparison's verdict is reported here, from the step's outputs.
+    - name: Report the ThinLTO cache check
+      if: steps.build.outputs.thinlto-verdict != ''
       shell: pwsh
       env:
-        CACHE_MODE: ${{ steps.cache-start.outputs.mode }}
-        CACHE_BASE: ${{ steps.cache-start.outputs.base }}
+        VERDICT: ${{ steps.build.outputs.thinlto-verdict }}
       run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH 'remote-cache.ps1')
-        Stop-ReapiProxy $env:CACHE_MODE $env:CACHE_BASE
-        exit 0
+        $notes = @{
+          identical = 'the link with the restored cache gave the same bytes as one without it'
+          differ = 'the link with the restored cache gave other bytes than one without it; the slot is reset, and the packages come from the link without it'
+          incomplete = 'the link without the cache did not finish; the cache is not checked, and not published'
+        }
+        if (-not $notes.ContainsKey($env:VERDICT)) { throw "Unknown ThinLTO cache verdict: $env:VERDICT" }
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "ThinLTO cache check: **$env:VERDICT** ($($notes[$env:VERDICT]))`n"
+        if ($env:VERDICT -ne 'identical') {
+          Write-Host "::warning title=ThinLTO cache::ThinLTO cache check: $env:VERDICT ($($notes[$env:VERDICT]))"
+        }
 
-    # The linker's ThinLTO cache (zelium_windows/thinlto.py), in a build that publishes it: each
-    # stage that does not finish notes which entries it read or wrote, and the tree carries that
-    # on; the stage that finishes packs those the whole build used, for build-steps.yml's thinlto
-    # job, which runs no build code, to check, sign and publish. Never fails the stage.
-    - name: Note the ThinLTO cache
+    # The archive build.py packed, for build-steps.yml's thinlto job, which runs no build code: it
+    # checks it against this digest and the format, signs and publishes it. Only after a build
+    # that wrote the cache and that `cache run` passed (a rejected CAS blob fails the step above).
+    - name: Hash the ThinLTO cache
+      id: thinlto-hash
       if: >-
-        steps.cache-start.outputs.mode == 'write' && inputs.arch == 'x64' &&
-        inputs.profile == 'official' && steps.build.outcome == 'success' &&
-        steps.build.outputs.finished != 'true'
+        steps.build.outputs.cache-mode == 'write' && steps.build.outputs.build-status == '0' &&
+        steps.build.outputs.finished == 'true' && steps.build.outputs.thinlto-packed == 'true'
       continue-on-error: true
       shell: pwsh
-      working-directory: ${{ env.ZELIUM_ROOT }}
-      run: python zelium_windows\thinlto.py note helium-windows\build\src\out\Default
+      env:
+        ARCHIVE: ${{ runner.temp }}\zelium-thinlto\thinlto-${{ inputs.arch }}.tar.zst
+      run: |
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact hash $env:ARCHIVE --output sha256
+        if ($LASTEXITCODE) { throw "Could not hash the ThinLTO cache: $LASTEXITCODE" }
 
-    # A rejected CAS blob prevents upload even if packing succeeded.
     - name: Upload the ThinLTO cache
       id: thinlto-upload
-      if: steps.cache-stop.outcome == 'success' && steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != ''
+      if: steps.thinlto-hash.outcome == 'success' && steps.thinlto-hash.outputs.sha256 != ''
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
@@ -502,17 +404,18 @@ runs:
         compression-level: 0
         overwrite: true
 
-    # For the cache-N job, which signs it (actions/attest-build-provenance) and publishes it; this
-    # job runs the build's code and so is given no way to sign anything. Only after a build that
-    # finished or stopped at the deadline: a failed build publishes nothing.
+    # For the cache-N job, which checks it against manifest-sha256, signs it
+    # (actions/attest-build-provenance) and publishes it; this job runs the build's code and so is
+    # given no way to sign anything. `cache run` hands a manifest on only in write mode, after a
+    # build that finished or stopped at the deadline, and with every blob intact.
     - name: Save the cache manifest
       id: manifest
-      if: steps.cache-stop.outputs.manifest-ready == 'true' && steps.build.outcome == 'success'
+      if: inputs.manifest-artifact != '' && steps.build.outputs.manifest-sha256 != ''
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: zelium-cache-manifest-${{ inputs.arch }}
-        path: ${{ runner.temp }}\zelium-cache\ac.new.zst
+        name: ${{ inputs.manifest-artifact }}
+        path: ${{ runner.temp }}\zelium-cache-manifest\ac.new.zst
         if-no-files-found: error
         retention-days: 1
         compression-level: 0
@@ -566,9 +469,20 @@ runs:
           ((Get-Item tree.zip).Length / 1GB), $minutes, $drive, (Get-FreeGB))
         exit 0
 
+    # The digest the next job checks before it unpacks the tree: a job output, which no other job
+    # can set (build-steps.yml passes it on as tree-sha256).
+    - name: Hash the tree
+      id: tree-hash
+      if: steps.pack.outcome == 'success'
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build
+      run: |
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact hash tree.zip --output sha256
+        if ($LASTEXITCODE) { throw "Could not hash the tree: $LASTEXITCODE" }
+
     - name: Upload the tree
       id: upload
-      if: steps.pack.outcome == 'success'
+      if: steps.tree-hash.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
@@ -579,7 +493,7 @@ runs:
         compression-level: 0
         overwrite: true
 
-    # The last step of the stage: tree-saved is read from the two uploads, not written by a step
+    # The last step of the stage: tree-sha256 is read from the two uploads, not written by a step
     # after them. A windows-2025 runner once failed to find pwsh for a step that only reported
     # the upload, 5 hours into a stage whose tree it had already uploaded.
     - name: Upload the tree again

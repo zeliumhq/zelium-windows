@@ -64,24 +64,30 @@ that only a Windows build needs. Each goes once Helium moves to a Chromium that 
 | --- | --- |
 | `main.yml` (run by hand) | checks the sources on Linux, builds each architecture in stages, packages, smoke-tests, publishes |
 | `smoke.yml` | starts a build's packages on a fresh GitHub-hosted runner before they are published: [Smoke test](#smoke-test) |
-| `build-steps.yml` | the stage chain, written by `tools/gen_build_steps.py` |
-| `lint.yml` | the workflows (actionlint), the scripts, and the patches against zelium `main` |
+| `build-steps.yml` | the stage chain, written by zelium's CI package: [Build stages](#build-stages) |
+| `lint.yml` | the workflows (actionlint), that `build-steps.yml` is the chain's, the scripts and their tests, and the patches against zelium `main` |
 | `warm-helium-cache.yml` (run by hand) | fills the remote cache for a new Helium release before zelium moves to it: [Cache warm-up](#cache-warm-up) |
 | `warm-helium-shard.yml` | one shard of it |
-| `bump.yml` (daily) | opens a pull request when zelium moves to a Helium that helium-windows has |
+| `bump.yml` (daily) | opens a pull request when zelium moves to a Helium that helium-windows has, or changes its CI package: [zelium's CI package](#zeliums-ci-package) |
 
 `main.yml` first runs, on a Linux runner and in a few minutes, everything that can fail before
 compiling: the Helium alignment, zelium's `scripts/check_patches.py`, and every patch against the
 real Windows sources (`tools/patch_check.py`, which streams only the files the patches touch out
 of the published archives). That `check` job runs the scripts of the zelium commit being built,
 so it gets no secret, and no later job takes anything from it but whether it passed. Then each
-Windows stage builds until its job's time is nearly up and
-hands the tree (tens of GB, zipped) to the next as an artifact. At that deadline `build.py`
-interrupts siso once and waits for it to save its state (`.siso_fs_state`), so the next stage
-builds only what is left (`zelium_windows/stage.py`). The stage that finishes packages
-if it has an hour left; otherwise a last job does. Once packaged, the tree artifact is deleted.
+architecture's chain of Windows stages ([Build stages](#build-stages)) builds until its job's
+time is nearly up and hands the tree (tens of GB, zipped) to the next as an artifact, with the
+zip's SHA-256 as a job output; the next stage checks the download against it before it unpacks
+anything. At that deadline `build.py` interrupts siso once and waits for it to save its state
+(`.siso_fs_state`), so the next stage builds only what is left (`zelium_windows/stage.py`). The
+stage that finishes packages if 75 minutes remain and the build is not a release from `main`;
+otherwise the `package` job does, on a fresh runner, and only that job gets the signing secrets.
+The packages' SHA-256 lines are a job output too, and `check_packages` takes no other files for
+the build's packages ([Verifying a release](#verifying-a-release)). Once packaged, the tree
+artifact is deleted.
 
-Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runner` (one
+Inputs: `zelium-ref` (default `main`: the zelium sources to build; the CI code comes from the
+`zelium` submodule, [below](#zeliums-ci-package)), `arch` (`x64`, `arm64` or `both`), `runner` (one
 GitHub-hosted runner label, default `windows-2025`: [Runners](#runners-and-what-a-build-costs)),
 `profile` (`official`, or `fast` to only check that it builds: no LTO, no PGO, no symbols),
 `do-release` and `release-to` (a pre-release here, tagged `<helium version>-<zelium commit>`, or the
@@ -90,11 +96,56 @@ when its secrets are set and the zelium commit is on zelium's `main`), `thinlto-
 `always` or `never`: [ThinLTO cache](#thinlto-cache)), `repro` (a build from nothing:
 [Reproducible builds](#reproducible-builds)).
 
+### Build stages
+
+`build-steps.yml` is the build of one architecture: up to 12 stages of up to 6 hours
+(`stage-N`), each of which hands its tree to the next, and `package` when the stage that
+finished did not package. Beside them run Linux jobs that run none of the build's code: `setup`
+plans the ThinLTO check, `cache-N` signs the cache manifest of stage N, `thinlto` publishes the
+ThinLTO cache, `gate` decides whether a release may ship the link, `delete-tree` deletes the tree
+once the packages exist, and `incomplete` fails the run when 12 stages were not enough. GitHub
+Actions has no loops, so zelium's CI package writes the file (`ci/zelium_ci/chain.py`), with
+each action pinned to the commit the other workflows and actions here pin it to; it is not edited
+by hand. Its Windows jobs use `.github/actions/prepare-environment`, `stage` and `package`, whose
+inputs and outputs the chain names. After a change of the pins or of the `zelium` submodule,
+write it again with the pinned zelium:
+
+```sh
+git submodule update --init --checkout zelium
+python3 zelium/ci/zelium_ci chain --platform windows --output .github/workflows/build-steps.yml \
+    --pins '.github/workflows/*.yml' --pins '.github/actions/*/action.yml'
+```
+
+`lint.yml` runs the same with `--check`, which fails with a diff when the file is not what the
+chain writes.
+
+### zelium's CI package
+
+The code the workflows share with zelium-linux is zelium's `ci/zelium_ci`
+([ci/README.md](https://github.com/zeliumhq/zelium/blob/main/ci/README.md)): the remote cache
+around a build (`cache run`), the ThinLTO cache, the warm-up, artifact digests, the smoke test,
+releases, and the chain above. The `zelium` submodule pins the commit whose package they run. No
+checkout fetches it (`update = none` in `.gitmodules`): `.github/actions/zelium-ci` reads the pin
+with `git rev-parse HEAD:zelium`, fetches only `ci/` and `tools/reapi-trust-proxy/` of that
+commit into the runner's temporary directory, and checks that it got that commit. So
+`zelium-ref` chooses the sources a build applies, not the code that holds its tokens and keys:
+the stage, package, smoke, release and warm-up steps run the pinned package whichever zelium
+commit they build. Two kinds of jobs take code from the commit being built: `main.yml`'s `check`
+job runs its `scripts/check_patches.py`, with no secret; and `build-steps.yml`'s Linux jobs check
+out its `ci/`, as zelium's chain writes them, where those that sign or publish run only for a
+build that writes the cache, of a commit on zelium's `main`.
+
+`bump.yml` moves the submodule to zelium's `main` when `ci/` or `tools/reapi-trust-proxy/`
+changed there and the new package writes the same `build-steps.yml`: a pull request made with
+`GITHUB_TOKEN` cannot change a workflow. Otherwise it leaves a notice, and the move is by hand:
+check out the new commit in `zelium`, write `build-steps.yml` again ([Build stages](#build-stages)),
+and commit both.
+
 ### Smoke test
 
-Before anything is published, `smoke.yml` (`tools/smoke_packages.py`, `tools/smoke.py`) tests the
-packages of every build except a `repro` one, on `windows-2025` (`windows-11-arm` for arm64), with
-no secret and no write permission, in about 3 minutes:
+Before anything is published, `smoke.yml` (`tools/smoke_packages.py`, zelium's `ci/smoke.py`)
+tests the packages of every build except a `repro` one, on `windows-2025` (`windows-11-arm` for
+arm64), with no secret and no write permission, in about 3 minutes:
 
 1. the portable zip, unpacked: its files and `chrome.exe`'s version resource (Zelium, Helium's
    version);
@@ -108,8 +159,9 @@ no secret and no write permission, in about 3 minutes:
 A failure to start, connect or load the page is tried once more with a new profile; a crash, a
 hang or a wrong version is not. `publish` needs it to pass. To test an earlier run's packages:
 `gh workflow run smoke.yml --ref main -f run-id=<run> -f arch=x64` (with `-f legacy=true` for a
-zelium from before 2026-12-18, whose files still say Helium and Chromium). `tools/smoke.py` is a
-copy of zelium-linux's `.github/scripts/smoke.py`; keep the two in step.
+zelium from before 2026-12-18, whose files still say Helium and Chromium). The browser check is
+`ci/smoke.py` of the pinned zelium, the one zelium-linux runs; the installer and the browsers run
+without the job's token and the runner's file commands.
 
 ### Tags and main's workflows
 
@@ -132,9 +184,11 @@ zelium's `dev` pre-release it touches only the `zelium-dev-windows-` files.
 With the `ZELIUM_CACHE_*` secrets set and `use-cache` on, siso looks each step up in zelium's
 shared REAPI cache before it runs it. A step it misses runs on the runner, as without the cache:
 nothing is executed remotely. The cache server is treated as untrusted storage. Each stage runs
-[reapi-trust-proxy](https://github.com/zeliumhq/zelium/tree/main/tools/reapi-trust-proxy) on
-`127.0.0.1:9092` between siso and the server (mTLS); the `cache` job builds it from zelium's
-`main`, whichever zelium commit is being built. The proxy:
+[reapi-trust-proxy](https://github.com/zeliumhq/zelium/tree/main/tools/reapi-trust-proxy)
+between siso and the server (mTLS), on a loopback port that the system picks. zelium's `cache run`
+builds it from the pinned zelium commit, starts it, deletes the client key from the disk once the
+proxy holds it, and runs `build.py` without the job's tokens, the cache's credentials and the
+runner's file commands, with the proxy's address in `SISO_REAPI_ADDRESS`. The proxy:
 
 - hashes every blob the server sends and rejects any that does not match its digest. siso then
   builds that step itself, but the stage fails with `SECURITY: CAS SHA-256 mismatch detected`
@@ -150,11 +204,13 @@ nothing is executed remotely. The cache server is treated as untrusted storage. 
 
 The cache is only for zelium commits on zelium's `main`. A build of any other commit (a branch,
 a pull request) does not use it at all: that code runs as the runner's administrator, beside the
-proxy and its mTLS key, so its stages do not even get the cache's secrets. Only a run from `main` on one of GitHub's standard Windows runners
-(`windows-2025`, `windows-2022`, `windows-latest`, `windows-11-arm`) writes to the cache. Each of
-its stages saves the merged manifest, and the `cache-N` job after the stage checks it
-(`reapi-trust-proxy inspect`), signs it (`actions/attest-build-provenance`) and uploads it. That
-job runs on Linux and runs none of the build's code; the stage jobs get no OIDC token, so the
+proxy and its mTLS key, so its stages do not even get the cache's secrets. Only a run from
+`main` on one of GitHub's standard Windows runners (`windows-2025`, `windows-2022`,
+`windows-latest`, `windows-11-arm`) writes to the cache. Each of its stages saves the merged
+manifest when the proxy found every blob it served intact, and reports its SHA-256; the `cache-N`
+job after the stage checks the download against it and with `reapi-trust-proxy inspect` (`cache
+inspect-manifest`), signs it (`actions/attest-build-provenance`) and uploads it. That job runs on
+Linux and runs none of the build's code; the stage jobs get no OIDC token, so the
 build cannot sign a manifest, and `cache-N` signs nothing a stage on another runner saved. Every
 other build of a commit on zelium's `main` reads `main`'s results and adds none. Each stage's job
 summary shows the proxy's hits, misses and writes.
@@ -183,7 +239,7 @@ gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-windows --ref main \
   and that commit's helium-chromium, and zelium's `main`. It runs on `main` only.
 - Each shard (`warm-helium-shard.yml`, `windows-2025`) prepares the tree as a build does
   (`build.py --warm N/M`), but with helium-windows at the release, and with zelium's and this
-  repository's patches applied file by file at `--fuzz=0` (`zelium_windows/warm.py`): a file of
+  repository's patches applied file by file at `--fuzz=0` (zelium's `ci/zelium_ci/warm`): a file of
   which one section does not apply stays as Helium has it, because zelium's port to the new Helium
   will most likely leave it that way. Every compile whose inputs come out the same as in that
   port's build is a hit for it. A compile that fails (a file whose patch went in, but not that of
@@ -192,13 +248,14 @@ gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-windows --ref main \
   each compile's output path, hashed, picks its shard, so the shares are disjoint, stable from one
   Helium to the next and within a few per cent of each other. A shard that runs out of time stops
   siso cleanly and publishes what it compiled.
-- Its `publish` job (Linux, no build code, `main` only) checks the manifest, signs it and uploads
+- Its `publish` job (Linux, no build code, `main` only) checks the manifest against the SHA-256
+  the shard reported and with `reapi-trust-proxy inspect`, signs it and uploads
   it to its own slot, `win-x64-official.helium-<version>-<helium-chromium>.shard-<n>`. The signer
   is `warm-helium-shard.yml` on `main`, not `build-steps.yml`: the shards' manifests can never
   stand in for a build's, nor a build's for a shard's.
 - `main.yml` derives the same `<version>-<helium-chromium>` from the helium-windows it pins, and
-  every stage loads the shards' manifests next to its slot's (`reapi-trust-proxy serve
-  -load-ac-slot`), each only after `gh attestation verify` against `warm-helium-shard.yml`. A
+  every stage loads the shards' manifests next to its slot's (`cache run --warm-key`), each only
+  after `gh attestation verify` against `warm-helium-shard.yml`. A
   build of another Helium never looks at them.
 
 A shard needs about 20 minutes to prepare the tree. Then it runs some 10,400 steps that every
@@ -218,7 +275,8 @@ of the link. `lld-link` keeps that code in `out\Default\thinlto-cache` (Chromium
 `/lldltocache`), one entry per module, keyed by the module's bitcode, its imports and exports and
 the code generation options, and reads it from there when the key comes up again. A rebuild of the
 same Helium with a few zelium changes finds most modules unchanged. The official x64 build carries
-that cache from one build to the next (`zelium_windows/thinlto.py`):
+that cache from one build to the next (zelium's `ci/zelium_ci/thinlto`, which
+`zelium_windows/ci.py` calls):
 
 - The first stage fetches `win-x64-official.thinlto` from the cache server, verifies it with
   `gh attestation verify` against `build-steps.yml` on `main`, and `build.py` unpacks it once GN has
@@ -235,17 +293,17 @@ that cache from one build to the next (`zelium_windows/thinlto.py`):
   puts nothing back.
 
 Chromium warns that the cache can make builds non-deterministic (`build/config/compiler/BUILD.gn`,
-crbug.com/1486045), so it is checked. `main.yml`'s `Plan the ThinLTO cache check` asks for a check
-until three checks in a row have passed, and again once the newest is a week old (`thinlto-check`:
-`auto`, `always` or `never`). When a restored link needs checking, the finishing stage runs the
-comparison and packages on the same runner if more than 210 minutes remain. With less time, it
-hands the original tree to the package job. The job that packages sets the cache and `chrome.dll`
-aside, links `chrome.dll` with an empty cache, rebuilds the mini installer and compares the binary
-and every entry the cold link wrote with the one of the same key. The packages use that second link.
-When anything differs, the `thinlto` job replaces
-the slot with a reset marker, and the next builds link cold until one publishes a new cache; the
-steps `ThinLTO cache check passed` and `ThinLTO cache check found differences` are what the plan
-counts.
+crbug.com/1486045), so it is checked. `build-steps.yml`'s `setup` job (`thinlto plan`) asks for a
+check until three checks in a row have passed, and again once the newest is a week old
+(`thinlto-check`: `auto`, `always` or `never`). When a restored link needs checking, the finishing
+stage runs the comparison and packages on the same runner if more than 210 minutes remain. With
+less time, or in a release from `main`, which only the package job signs, it hands the original
+tree to the package job. The job that packages sets the cache and `chrome.dll` aside, links
+`chrome.dll` with an empty cache, rebuilds the mini installer and compares the binary and every
+entry the cold link wrote with the one of the same key. The packages use that second link. When
+anything differs, the `thinlto` job replaces the slot with a reset marker, and the next builds
+link cold until one publishes a new cache; the steps `ThinLTO cache check passed` and `ThinLTO
+cache check found differences` are what the plan counts.
 
 For publication the workflow requires a commit on zelium main and a standard GitHub-hosted
 runner on this repository's main. Official x64 releases can restore a verified ThinLTO archive
@@ -316,7 +374,8 @@ Without signing secrets the packages are unsigned and SmartScreen warns on first
 Each job gets only the secrets it uses, and the workflow calls pass them explicitly, never
 `secrets: inherit`. `ZELIUM_REPO_TOKEN` reaches only the `publish` job of a run with
 `release-to: zelium-dev`; the cache secrets reach a stage only when the `cache` job chose to use
-the cache, and the signing secrets only the packaging of a release from `main`. The `prepare` and
+the cache, and there only `cache run` and the proxy see them, not `build.py`; the signing secrets
+reach only the `package` job of a release from `main`. The `prepare` and
 `check` jobs get none. A repository secret can still be read by a workflow on any branch of this
 repository, so anyone who may push a branch here can read it. Keep that to people you trust, or
 keep the zelium-dev token and the cache secrets in an environment that only `main` may deploy to
@@ -333,8 +392,9 @@ debug symbols (zelium publishes none), which keeps the PDB of `chrome.dll` small
 
 - **`windows-2025` in a private repository** has 2 cores and 8 GB of RAM, and a job ends after
   6 hours, about 4 of them building once the tree is unpacked and packed again; its 2 vCPUs are
-  two threads of one core. An official x64 build then takes some 10 to 20 stages (the chain has
-  24), two to five days, and at GitHub's $0.010 per Windows minute about $35 to $70. The link of `chrome.dll` with ThinLTO in 8 GB is
+  two threads of one core. An official x64 build without the cache then takes some nine of the
+  chain's 12 stages ([Reproducible builds](#reproducible-builds)), two days, and at GitHub's
+  $0.010 per Windows minute about $35. The link of `chrome.dll` with ThinLTO in 8 GB is
   the step most likely to fail; each stage on a GitHub-hosted runner first adds a pagefile of up
   to 32 GB on the drive with the most room to spare, so that the link can commit far more memory
   than the runner has.
@@ -355,10 +415,12 @@ The tree artifact is billed by the hour while it exists (a day at most).
 
 ## Verifying a release
 
-Release checks and releases validate the same package names and SHA-256 checksums after the smoke
-test. A job without release permissions attests each package and verifies the signed bundle.
-The publish job recomputes the checksums and compares them with the digest from that job before
-creating a tag or uploading any files.
+Release checks and releases verify the same packages after the smoke test. `check_packages`,
+which has no release permissions, requires exactly the installer, mini installer, zip and
+checksums file of each architecture, each package with the SHA-256 its producer job reported,
+attests them, and verifies the attestations of the exact signer: `main.yml` on this run's ref and
+commit, in this run (`release verify-packages`). `publish` checks the files against that job's
+digest again before it creates a tag or uploads anything.
 
 Each installer and zip that `main.yml` publishes has a signed SLSA build provenance attestation,
 listed at <https://github.com/zeliumhq/zelium-windows/attestations>. With the
@@ -367,7 +429,7 @@ listed at <https://github.com/zeliumhq/zelium-windows/attestations>. With the
 ```
 gh attestation verify zelium_<version>_x64-installer.exe \
   --repo zeliumhq/zelium-windows \
-  --signer-workflow zeliumhq/zelium-windows/.github/workflows/main.yml@refs/heads/main \
+  --cert-identity https://github.com/zeliumhq/zelium-windows/.github/workflows/main.yml@refs/heads/main \
   --source-ref refs/heads/main \
   --deny-self-hosted-runners
 ```
@@ -391,21 +453,24 @@ python build.py --profile fast
 python package.py
 ```
 
-`--zelium DIR` (or `ZELIUM_DIR`) points at another zelium checkout. The tree is in
-`helium-windows\build\src`; a second run of `build.py` starts again from the archives.
+The clone leaves `zelium` empty (the submodule has `update = none`), and the second `git clone`
+puts zelium's `main` there: the patches the build applies, and the `ci/zelium_ci` it imports.
+`git submodule update --init --checkout zelium` checks out the pinned commit instead.
+`--zelium DIR` (or `ZELIUM_DIR`) points at another zelium checkout, and `ZELIUM_CI` at another
+`ci` directory. The tree is in `helium-windows\build\src`; a second run of `build.py` starts
+again from the archives.
 
 ## Keeping up
 
 - `tools/align.py check|find|bump`: whether helium-windows pins zelium's Helium, which commit
-  does, and moving the submodule there. `bump.yml` runs it every day.
+  does, and moving the submodule there. `bump.yml` runs it every day, and moves the `zelium`
+  submodule ([zelium's CI package](#zeliums-ci-package)).
 - `tools/patch_check.py --cache DIR`: every patch and the string rewrites on Linux, without a
   Windows machine. Run it after changing a patch here or in zelium.
-- `tools/gen_build_steps.py [--stages N]`: rewrite `build-steps.yml` after changing it. It pins
-  each action to the commit `main.yml` pins it to.
 - Every action the workflows use is pinned to a commit, with its version in a comment, and
-  Dependabot proposes new ones every week (`.github/dependabot.yml`); run
-  `tools/gen_build_steps.py` on its pull request, since `lint.yml` checks that `build-steps.yml`
-  is up to date.
+  Dependabot proposes new ones every week (`.github/dependabot.yml`); write `build-steps.yml`
+  again on its pull request ([Build stages](#build-stages)), since `lint.yml` checks that it is
+  up to date. `lint.yml` also pins actionlint's release archive by its SHA-256.
 - The Python packages CI installs are pinned with their hashes in each action's
   `requirements*.txt`, made from the `.in` file beside it with `uv pip compile` (the command is at
   the top of each file) for Python 3.12 on Windows. pip installs nothing else.

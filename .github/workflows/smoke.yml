@@ -2,7 +2,8 @@ name: Smoke test
 
 # Starts the packages of a build on a GitHub-hosted Windows runner and checks that they work: the
 # portable zip unpacked and the installer installed silently, each headless with its sandbox
-# (tools/smoke_packages.py and tools/smoke.py). main.yml publishes nothing that fails it. By hand,
+# (tools/smoke_packages.py and the smoke test of zelium's CI package, ci/smoke.py, of the zelium
+# commit the submodule pins). main.yml publishes nothing that fails it. By hand,
 # with run-id, it tests the packages of an earlier main.yml run without building again.
 #
 # It runs the build's code with no secret and no write permission.
@@ -79,6 +80,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
 
       # The Helium and Chromium the build pinned, which the browser has to name.
       - name: Check out the build's Helium

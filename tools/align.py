@@ -29,7 +29,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 # pylint: disable=wrong-import-position
-from zelium_windows import HELIUM_WINDOWS, ZELIUM_DIR, retry
+from zelium_windows import HELIUM_WINDOWS, ZELIUM_DIR
+from zelium_ci import retry
 
 HELIUM_LINUX_URL = 'https://github.com/imputnet/helium-linux'
 # find and bump exit with this when helium-windows has no commit on zelium's Helium yet.

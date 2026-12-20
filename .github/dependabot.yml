@@ -1,6 +1,6 @@
 # The actions the workflows and the composite actions use are pinned to commits; this proposes
-# new ones once a week. build-steps.yml takes its pins from main.yml (tools/gen_build_steps.py),
-# which the same pull request updates.
+# new ones once a week. build-steps.yml, which zelium's chain writes, takes its pins from the other
+# workflows and actions (chain --pins), and the same pull request updates it.
 version: 2
 updates:
   - package-ecosystem: github-actions

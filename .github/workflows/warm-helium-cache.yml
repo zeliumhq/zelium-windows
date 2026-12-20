@@ -15,9 +15,10 @@ run-name: Warm up the cache for Helium ${{ inputs.helium-tag }} (${{ inputs.shar
 # Helium (main.yml's warm-key) loads those manifests next to its own: every compile whose inputs
 # came out the same as in the warm-up is a cache hit.
 #
-# Who may do what: check and cache have contents: read only; a shard's compile job (build code)
-# contents: read; its publish job (GitHub-hosted, no build code, main only) id-token and
-# attestations: write.
+# Who may do what: check has contents: read only; a shard's compile job (build code) contents:
+# read; its publish job (GitHub-hosted, no build code, main only) id-token and attestations: write.
+# The shards build reapi-trust-proxy themselves, from zelium's CI package of the commit this
+# repository's submodule pins.
 
 on:
   workflow_dispatch:
@@ -62,6 +63,13 @@ jobs:
       matrix: ${{ steps.check.outputs.matrix }}
       shards: ${{ steps.check.outputs.shards }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
       - name: Check the tag and the shards
         id: check
         env:
@@ -82,11 +90,6 @@ jobs:
           fi
           if ! [[ "$TAG" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}$ ]]; then
             echo "::error::'${TAG}' is not a Helium release tag (A.B.C.D)"
-            exit 1
-          fi
-          # win-x64-official.helium-<tag>-<12 hex>.shard-NN has to fit the proxy's 64 characters.
-          if [ "${#TAG}" -gt 13 ]; then
-            echo "::error::'${TAG}' is longer than the 13 characters a warm-up slot has room for"
             exit 1
           fi
           if ! [[ "$SHARDS" =~ ^([1-9]|1[0-6])$ ]]; then
@@ -144,10 +147,19 @@ jobs:
             exit 1
           fi
 
+          key="$(python3 "$ZELIUM_CI/zelium_ci" slot warm-key --helium-version "$TAG" \
+              --helium-commit "$chromium")"
+          # win-x64-official.helium-<key>.shard-<n> has to fit the proxy's 64 characters.
+          if ! python3 "$ZELIUM_CI/zelium_ci" slot check win-x64-official --warm-key "$key" \
+              --shards "$SHARDS"; then
+            echo "::error::the warm-up slots of ${key} are not valid slot names"
+            exit 1
+          fi
+
           {
             echo "tag=${TAG}"
             echo "commit=${sha}"
-            echo "key=${TAG}-${chromium:0:12}"
+            echo "key=${key}"
             echo "zelium-sha=${zelium}"
             echo "shards=${SHARDS}"
             echo "matrix=$(seq -s, 1 "$SHARDS" | sed 's/.*/[&]/')"
@@ -161,65 +173,12 @@ jobs:
             echo "| helium-windows | \`${sha}\` |"
             echo "| helium-chromium | \`${chromium}\` |"
             echo "| zelium | \`${zelium}\` (main) |"
-            echo "| Slots | \`win-x64-official.helium-${TAG}-${chromium:0:12}.shard-1\` to \`-${SHARDS}\` |"
+            echo "| Slots | \`win-x64-official.helium-${key}.shard-1\` to \`-${SHARDS}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-  # As main.yml's cache job: the proxy from zelium's main, for Windows (the shards) and Linux (their
-  # publish jobs).
-  cache:
-    name: Build the cache proxy
-    needs: check
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      proxy-sha256-windows: ${{ steps.build-proxy.outputs.sha256-windows }}
-      proxy-sha256-linux: ${{ steps.build-proxy.outputs.sha256-linux }}
-    steps:
-      - name: Check out reapi-trust-proxy
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: zeliumhq/zelium
-          ref: main
-          path: zelium
-          sparse-checkout: tools/reapi-trust-proxy
-          persist-credentials: false
-
-      # No Actions cache: its GOCACHE holds compiled packages that go.sum does not check.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
-          cache: false
-
-      - name: Build reapi-trust-proxy
-        id: build-proxy
-        working-directory: zelium/tools/reapi-trust-proxy
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          for attempt in 1 2 3 4; do
-            go mod download && break
-            [ "$attempt" -lt 4 ] || exit 1
-            echo "::warning::Downloading Go modules failed (attempt $attempt of 4); trying again"
-            sleep $((15 * attempt))
-          done
-          out="$RUNNER_TEMP/reapi-trust-proxy"
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/reapi-trust-proxy.exe" .
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/reapi-trust-proxy" .
-          echo "reapi-trust-proxy from zeliumhq/zelium $(git rev-parse HEAD), $(go version)"
-          sha256sum "$out"/*
-          echo "sha256-windows=$(sha256sum "$out/reapi-trust-proxy.exe" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "sha256-linux=$(sha256sum "$out/reapi-trust-proxy" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: reapi-trust-proxy
-          path: ${{ runner.temp }}/reapi-trust-proxy/
-          if-no-files-found: error
-          retention-days: 2
 
   shard:
     name: Shard ${{ matrix.shard }}
-    needs: [check, cache]
+    needs: check
     strategy:
       matrix:
         shard: ${{ fromJSON(needs.check.outputs.matrix) }}
@@ -242,5 +201,3 @@ jobs:
       warm-key: ${{ needs.check.outputs.key }}
       helium-commit: ${{ needs.check.outputs.commit }}
       zelium-sha: ${{ needs.check.outputs.zelium-sha }}
-      proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
-      proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}

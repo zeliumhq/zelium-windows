@@ -1,0 +1,200 @@
+# Copyright 2026 The zelium Authors
+# You can use, redistribute, and/or modify this source code under
+# the terms of the GPL-3.0 license that can be found in the LICENSE file.
+"""What build.py does in a CI job around the build, as the child of zelium_ci's `cache run`.
+
+The stage action (.github/actions/stage) runs build.py under `cache run`, which gives it no way to
+talk to the runner: no GITHUB_OUTPUT, no step summary, and workflow commands it prints are not
+acted on. build.py reports what the action needs as name=value lines in the file that
+ZELIUM_CHILD_OUTPUT names (report()), and `cache run --forward-output NAME` makes those the step's
+outputs:
+
+    finished            true when the build is complete (and build.py exits with 0)
+    package-here        true when this job packages: the build finished with the time for it (and
+                        for the comparison first, when that is required), and the job may
+                        (ZELIUM_PACKAGE_ALLOWED)
+    thinlto-required    true when the link started from a restored ThinLTO cache that this run
+                        checks (ZELIUM_THINLTO_CHECK, the plan of build-steps.yml's setup job)
+    thinlto-verdict     identical, differ or incomplete, when this job compared
+    thinlto-link-base   cold, or the SHA-256 of the archive the link restored (with
+                        ZELIUM_THINLTO_SLOT)
+    thinlto-packed      true when the entries the build used are packed in ZELIUM_THINLTO_PACK,
+                        for build-steps.yml's thinlto job to check, sign and publish
+
+The ThinLTO cache itself is zelium_ci.thinlto's: before_build() restores it once per build and
+marks it before each job of a build that writes the remote cache; stopped() notes what a job that
+ran out of time used; finish() ends a build that finished as `thinlto stage-plan` says: it packs
+the cache (a build that writes the remote cache, after a cold link or before a required
+comparison), and compares when this job has the time: it sets the cache and the binaries linked
+with it aside (`thinlto aside`), links again without the cache, and compares (`thinlto verdict`).
+A link without the cache that does not finish puts the build back (`thinlto put-back`) and builds
+on from it: the packages never mix the two links.
+"""
+
+import dataclasses
+import os
+import shutil
+import time
+from pathlib import Path
+
+from zelium_ci import gha, platforms
+from zelium_ci.cache import CHILD_OUTPUT_ENV
+from zelium_ci.thinlto import Refused, before_build as thinlto_before_build
+from zelium_ci.thinlto import cache as thinlto_cache
+from zelium_ci.thinlto import check as thinlto_check
+from zelium_ci.thinlto import policy
+
+OUTPUTS = ('finished', 'package-here', 'thinlto-required', 'thinlto-verdict',
+           'thinlto-link-base', 'thinlto-packed')
+PLATFORM = 'windows'
+TITLE = 'ThinLTO cache'
+# Of the job's time: what the link without the cache leaves for putting the build back and
+# packaging, and what a build put back leaves for packaging (zelium_ci.thinlto.policy keeps
+# CHECK_RESERVE for both and the link).
+CHECK_KEEP = 120 * 60
+REBUILD_KEEP = 60 * 60
+
+
+def _flag(value):
+    return 'true' if value else 'false'
+
+
+def report(values, environ=None):
+    """Hands name=value lines to `cache run`, which forwards those it was told to; prints them"""
+    environ = os.environ if environ is None else environ
+    text = ''.join(f'{name}={value}\n' for name, value in values.items())
+    print(text, end='', flush=True)
+    path = environ.get(CHILD_OUTPUT_ENV)
+    if path:
+        with open(path, 'a', encoding='utf-8', newline='\n') as file:
+            file.write(text)
+
+
+@dataclasses.dataclass(frozen=True)
+class Settings:
+    """What the stage action tells the build of its job"""
+
+    slot: str = ''  # ZELIUM_THINLTO_SLOT: <build slot>.thinlto; empty without a ThinLTO cache
+    write: bool = False  # ZELIUM_REMOTE_CACHE=write: this build publishes the cache
+    check: bool = False  # ZELIUM_THINLTO_CHECK=true: the plan checks a restored cache
+    package_allowed: bool = True  # ZELIUM_PACKAGE_ALLOWED
+    pack_to: str = ''  # ZELIUM_THINLTO_PACK: where the archive to publish goes
+    started: int = 0  # ZELIUM_JOB_STARTED_AT, Unix time
+    job_seconds: int = 360 * 60  # ZELIUM_JOB_MINUTES
+
+    @classmethod
+    def from_env(cls, environ=None):
+        environ = os.environ if environ is None else environ
+        return cls(slot=environ.get('ZELIUM_THINLTO_SLOT', ''),
+                   write=environ.get('ZELIUM_REMOTE_CACHE', '') == 'write',
+                   check=environ.get('ZELIUM_THINLTO_CHECK', '') == 'true',
+                   package_allowed=environ.get('ZELIUM_PACKAGE_ALLOWED', 'true') == 'true',
+                   pack_to=environ.get('ZELIUM_THINLTO_PACK', ''),
+                   started=int(environ.get('ZELIUM_JOB_STARTED_AT') or time.time()),
+                   job_seconds=int(environ.get('ZELIUM_JOB_MINUTES') or 360) * 60)
+
+
+def before_build(out_dir, environ=None):
+    """zelium_ci.thinlto.before_build, marking in a build that writes the remote cache"""
+    environ = dict(os.environ if environ is None else environ)
+    environ['ZELIUM_THINLTO_MARK'] = _flag(environ.get('ZELIUM_REMOTE_CACHE') == 'write')
+    return thinlto_before_build(out_dir, PLATFORM, environ)
+
+
+def stopped(out_dir, settings=None, environ=None):
+    """A CI job that ran out of time: notes the ThinLTO cache entries it used; reports"""
+    settings = settings or Settings.from_env(environ)
+    if settings.slot and settings.write:
+        try:
+            state, entries, used = thinlto_cache.note(out_dir)
+            print(f'{len(entries)} entries in the ThinLTO cache; this job read or wrote '
+                  f'{len(used)}, the build so far {len(state["used"])}', flush=True)
+        except (OSError, Refused) as error:
+            gha.warning(f'could not note the entries this job used: {error}', title=TITLE)
+    report({'finished': 'false', 'package-here': 'false'}, environ)
+
+
+def pack(out_dir, settings):
+    """Packs the entries the build used to settings.pack_to; whether it holds an archive now"""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(settings.pack_to)), exist_ok=True)
+        done = thinlto_cache.pack(out_dir, settings.pack_to, settings.slot,
+                                  platforms.get(PLATFORM).thinlto_format)
+    except (OSError, Refused) as error:
+        gha.warning(f'could not pack the ThinLTO cache: {error}', title=TITLE)
+        return False
+    return bool(done['sha256'])
+
+
+def compare(out_dir, check_dir, rebuild, settings):
+    """Links the binaries once more without the cache and compares: (verdict, finished)
+
+    rebuild(stage_seconds) builds until stage_seconds into the job: whether it finished.
+    """
+    check_dir = Path(check_dir)
+    shutil.rmtree(check_dir, ignore_errors=True)
+    adapter = platforms.get(PLATFORM)
+    try:
+        thinlto_check.aside(out_dir, check_dir, thinlto_check.default_binaries(adapter),
+                            thinlto_check.ADVISORY.get(PLATFORM, ()))
+    except (OSError, Refused) as error:
+        # Nothing was moved: the build stands as it was, unchecked.
+        gha.warning(f'the ThinLTO cache is not checked: {error}', title=TITLE)
+        return '', True
+    started = time.monotonic()
+    linked = rebuild(settings.job_seconds - CHECK_KEEP)
+    minutes = round((time.monotonic() - started) / 60)
+    if not linked:
+        print(f'The link without the cache did not finish in {minutes} minutes; the cache is not '
+              'checked, and not published. The build goes on from the link with it.', flush=True)
+        try:
+            thinlto_check.put_back(check_dir, out_dir)
+        except (OSError, Refused) as error:
+            raise SystemExit(f'error: could not put the build back after the check: {error}') \
+                from error
+        shutil.rmtree(check_dir, ignore_errors=True)
+        return 'incomplete', rebuild(settings.job_seconds - REBUILD_KEEP)
+    try:
+        found = thinlto_check.verdict(check_dir, out_dir)
+        verdict = found['result']
+    except (OSError, Refused) as error:
+        # The tree holds the link without the cache, whole: it says nothing of the cache.
+        gha.warning(f'could not compare the two links: {error}', title=TITLE)
+        verdict = 'incomplete'
+    shutil.rmtree(check_dir, ignore_errors=True)
+    print(f'ThinLTO cache check: {verdict} ({minutes} minutes to link without the cache; the '
+          'packages come from that link)', flush=True)
+    return verdict, True
+
+
+def finish(out_dir, check_dir, rebuild, settings=None, environ=None, now=time.time):
+    """The end of a CI build that finished: the ThinLTO cache as above, and the report
+
+    Returns whether the build is still complete: False only when a comparison's link without the
+    cache did not finish and the build put back could not finish either.
+    """
+    settings = settings or Settings.from_env(environ)
+    base = thinlto_cache.base_digest(thinlto_cache.read_base(out_dir)) if settings.slot else ''
+    restored = base not in ('', 'cold')
+    plan = policy.stage_plan(finished=True, restored=restored, check=settings.check,
+                             # The plan checks only builds that publish the cache.
+                             mark=True, package_allowed=settings.package_allowed,
+                             elapsed_seconds=int(now() - settings.started),
+                             job_seconds=settings.job_seconds)
+    print(f'ThinLTO cache: {base or "none"}; {plan.reason}', flush=True)
+    packed = False
+    if settings.slot and settings.write and settings.pack_to and (
+            not restored or plan.check_required):
+        packed = pack(out_dir, settings)
+    verdict, finished = '', True
+    if plan.check_here:
+        verdict, finished = compare(out_dir, check_dir, rebuild, settings)
+    report({
+        'finished': _flag(finished),
+        'package-here': _flag(finished and plan.package_here),
+        'thinlto-required': _flag(plan.check_required),
+        'thinlto-verdict': verdict,
+        'thinlto-link-base': base,
+        'thinlto-packed': _flag(packed),
+    }, environ)
+    return finished

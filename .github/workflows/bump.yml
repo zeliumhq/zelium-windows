@@ -1,7 +1,13 @@
-name: Follow zelium's Helium
+name: Follow zelium
 
 # zelium moves to a new Helium by bumping its helium-linux submodule. This finds the
-# helium-windows commit that pins the same helium-chromium and opens a pull request for it.
+# helium-windows commit that pins the same helium-chromium, moves the zelium submodule (the CI
+# package every workflow here loads, git rev-parse HEAD:zelium) to zelium's main when its ci/ or
+# tools/reapi-trust-proxy/ changed, and opens a pull request for both.
+#
+# The submodule pins only the CI tooling: main.yml builds whatever zelium-ref names. A new CI
+# package that writes another build-steps.yml is left to a person, since GITHUB_TOKEN may not push
+# a change to .github/workflows.
 
 on:
   schedule:
@@ -21,6 +27,11 @@ jobs:
           submodules: true
           fetch-depth: 0
 
+      # The pinned one, for align.py's retries.
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
+      # zelium's main, in the submodule's path.
       - name: Check out zelium
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -48,24 +59,66 @@ jobs:
             echo "commit=$(git -C helium-windows rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
 
+      # Only a CI package whose chain is the build-steps.yml here: the chain is checked with the
+      # new package's own chain.py (lint.yml does the same with the pinned one).
+      - name: Move the zelium submodule to zelium's main
+        id: ci
+        run: |
+          pin=$(git rev-parse HEAD:zelium)
+          main=$(git -C zelium rev-parse HEAD)
+          if [ "$pin" = "$main" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "The zelium submodule pins zelium's main already"
+            exit 0
+          fi
+          python3 "$ZELIUM_CI/zelium_ci" retry --what 'Fetching the pinned zelium' -- \
+            git -C zelium fetch -q --depth 1 origin "$pin"
+          if git -C zelium diff --quiet "$pin" "$main" -- ci tools/reapi-trust-proxy; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "zelium's CI package is the same at main ($main) as at the pin ($pin)"
+            exit 0
+          fi
+          if ! python3 zelium/ci/zelium_ci chain --platform windows --check \
+              --output .github/workflows/build-steps.yml \
+              --pins '.github/workflows/*.yml' --pins '.github/actions/*/action.yml'; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::zelium's CI package at $main writes another build-steps.yml; move the submodule and write build-steps.yml again by hand (README.md, \"Build stages\")"
+            exit 0
+          fi
+          git add zelium
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "commit=$main" >> "$GITHUB_OUTPUT"
+
       # Needs "Allow GitHub Actions to create and approve pull requests" in the repository's
       # Actions settings. A pull request opened with GITHUB_TOKEN starts no workflows, so run
       # Lint on its branch by hand (or close and reopen it).
       - name: Open a pull request
-        if: steps.bump.outputs.changed == 'true'
+        if: steps.bump.outputs.changed == 'true' || steps.ci.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ steps.bump.outputs.commit }}
+          HELIUM: ${{ steps.bump.outputs.changed == 'true' && steps.bump.outputs.commit || '' }}
+          ZELIUM: ${{ steps.ci.outputs.changed == 'true' && steps.ci.outputs.commit || '' }}
         run: |
-          branch="bump/helium-windows-${COMMIT:0:12}"
+          subjects=() body=() parts=()
+          if [ -n "$HELIUM" ]; then
+            subjects+=("helium-windows to ${HELIUM:0:12}")
+            body+=("zelium's helium-linux now pins a helium-chromium that helium-windows ${HELIUM} also pins. Check that the patches still apply (Lint) before merging.")
+            parts+=("helium-windows-${HELIUM:0:12}")
+          fi
+          if [ -n "$ZELIUM" ]; then
+            subjects+=("zelium's CI package to ${ZELIUM:0:12}")
+            body+=("zeliumhq/zelium ${ZELIUM} changed ci/ or tools/reapi-trust-proxy/; its chain writes the same build-steps.yml.")
+            parts+=("zelium-${ZELIUM:0:12}")
+          fi
+          branch="bump/$(IFS=-; echo "${parts[*]}")"
           if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
             echo "$branch already exists"
             exit 0
           fi
+          title="Move ${subjects[0]}${subjects[1]:+ and ${subjects[1]}}"
           git config user.name 'github-actions[bot]'
           git config user.email '41898099+github-actions[bot]@users.noreply.github.com'
           git switch -c "$branch"
-          git commit -m "Move helium-windows to ${COMMIT:0:12}, which pins zelium's Helium"
+          git commit -m "$title"
           git push origin "$branch"
-          gh pr create --head "$branch" --title "Move helium-windows to ${COMMIT:0:12}" \
-            --body "zelium's helium-linux now pins a helium-chromium that helium-windows ${COMMIT} also pins. Check that the patches still apply (Lint) before merging."
+          gh pr create --head "$branch" --title "$title" --body "$(printf '%s\n\n' "${body[@]}")"

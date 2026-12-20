@@ -1,3 +1,7 @@
 [submodule "helium-windows"]
 	path = helium-windows
 	url = https://github.com/imputnet/helium-windows
+[submodule "zelium"]
+	path = zelium
+	url = https://github.com/zeliumhq/zelium.git
+	update = none

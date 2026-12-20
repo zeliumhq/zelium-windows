@@ -69,7 +69,8 @@ permissions:
 jobs:
   # What the build is of. zeliumhq/zelium is public: no job but publish (zelium-dev) needs a token
   # for it. This job runs no code of the zelium commit, which may be any branch (the check job
-  # does), and has no secret.
+  # does), and has no secret. zelium's CI package (tags, slot names) comes from the zelium commit
+  # this repository's submodule pins, as in every job that runs it.
   prepare:
     name: Resolve the sources
     runs-on: ubuntu-latest
@@ -81,6 +82,8 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       warm-key: ${{ steps.resolve.outputs.warm-key }}
       arches: ${{ steps.resolve.outputs.arches }}
+      x64: ${{ steps.resolve.outputs.x64 }}
+      arm64: ${{ steps.resolve.outputs.arm64 }}
       repro-slot: ${{ steps.resolve.outputs.repro-slot }}
       repro-shards: ${{ steps.resolve.outputs.repro-shards }}
     steps:
@@ -119,6 +122,9 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
       - name: Check out zelium
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -134,32 +140,39 @@ jobs:
           RUNNER: ${{ inputs.runner }}
           REPRO: ${{ inputs.repro }}
         run: |
+          ci="$ZELIUM_CI/zelium_ci"
           sha=$(git -C zelium rev-parse HEAD)
           version=$(python3 helium-windows/helium-chromium/utils/helium_version.py --print \
             --tree helium-windows/helium-chromium --platform-tree helium-windows)
+          tag=$(env -u GITHUB_OUTPUT python3 "$ci" release tag --platform windows \
+            --version "$version" --zelium-sha "$sha")
           # The manifests of a cache warm-up of this Helium (warm-helium-cache.yml) are in slots
           # named by its version and its helium-chromium commit.
-          helium_chromium=$(git -C helium-windows/helium-chromium rev-parse HEAD)
+          warm_key=$(python3 "$ci" slot warm-key --helium-version "$version" \
+            --helium-commit "$(git -C helium-windows/helium-chromium rev-parse HEAD)")
           case "$ARCH" in
-            both) arches='["x64","arm64"]' ;;
-            *) arches="[\"$ARCH\"]" ;;
+            both) arches='["x64","arm64"]' x64=true arm64=true ;;
+            x64) arches='["x64"]' x64=true arm64=false ;;
+            arm64) arches='["arm64"]' x64=false arm64=true ;;
+            *) echo "::error::Unknown arch $ARCH"; exit 1 ;;
           esac
           # A repro build's slot, this run's own (README.md, "Reproducible builds"), and its shards'
           # under it, which have to fit reapi-trust-proxy's 64 characters.
-          warm_key="$version-${helium_chromium:0:12}"
           shards=16
-          repro_slot="win-x64-repro-$(printf '%x' "$GITHUB_RUN_ID")"
-          longest="$repro_slot.helium-$warm_key.shard-$shards"
-          if [ "$REPRO" = true ] && [ "${#longest}" -gt 64 ]; then
-            echo "::error::The repro shards' slot $longest is longer than 64 characters"
+          repro_slot=$(python3 "$ci" slot repro --platform windows --arch x64 --run-id "$GITHUB_RUN_ID")
+          if [ "$REPRO" = true ] &&
+              ! python3 "$ci" slot check "$repro_slot" --warm-key "$warm_key" --shards "$shards"; then
+            echo "::error::The repro shards' slots under $repro_slot are not valid slot names"
             exit 1
           fi
           {
             echo "sha=$sha"
             echo "version=$version"
-            echo "tag=$version-${sha:0:8}"
+            echo "tag=$tag"
             echo "warm-key=$warm_key"
             echo "arches=$arches"
+            echo "x64=$x64"
+            echo "arm64=$arm64"
             echo "repro-slot=$repro_slot"
             echo "repro-shards=$(seq -s, 1 "$shards" | sed 's/.*/[&]/')"
           } >> "$GITHUB_OUTPUT"
@@ -184,6 +197,9 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
       - name: Check out zelium
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -196,13 +212,10 @@ jobs:
       - name: Check that helium-windows pins zelium's Helium
         run: python3 tools/align.py check --zelium zelium
 
-      # zelium's own patch lint, with helium-windows' (identical) helium-chromium standing in for
+      # zelium's own patch lint, against helium-windows' helium-chromium, which is identical to
       # helium-linux's.
       - name: Check zelium's patches
-        run: |
-          mkdir -p zelium/helium-linux
-          ln -sfn ../../helium-windows/helium-chromium zelium/helium-linux/helium-chromium
-          python3 zelium/scripts/check_patches.py
+        run: python3 zelium/scripts/check_patches.py --helium helium-windows/helium-chromium
 
       # A patch that does not apply would fail the first Windows stage after an hour; this
       # finds it in a few minutes.
@@ -213,20 +226,18 @@ jobs:
 
   # zelium's remote cache (zeliumhq/zelium tools/reapi-trust-proxy): the cache server is untrusted
   # storage, and action results come only from manifests that this repository's main signed. This
-  # job decides how the build uses it and builds the proxy, and runs no code of the zelium commit
-  # being built, so that commit cannot talk its way into a write.
+  # job decides how the build uses it and runs no code of the zelium commit being built, so that
+  # commit cannot talk its way into a write. Each job that uses the cache builds the proxy from
+  # zelium's CI package of the commit the submodule pins; build-steps.yml's setup job plans the
+  # ThinLTO cache check.
   cache:
     name: Set up the remote cache
     needs: prepare
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read  # the ThinLTO cache plan reads the jobs of earlier runs
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
-      thinlto-check: ${{ steps.thinlto-plan.outputs.check }}
-      proxy-sha256-windows: ${{ steps.build-proxy.outputs.sha256-windows }}
-      proxy-sha256-linux: ${{ steps.build-proxy.outputs.sha256-linux }}
     steps:
       # write: this workflow runs from main on one of GitHub's standard Windows runners and builds
       # a zelium commit on zelium's main. The cache-N jobs of build-steps.yml then sign each
@@ -314,126 +325,6 @@ jobs:
           echo "Remote cache: $mode ($why)"
           echo "Remote cache: **$mode** ($why)" >> "$GITHUB_STEP_SUMMARY"
 
-      # Whether a build that links with a restored ThinLTO cache checks it (README.md, "ThinLTO
-      # cache"): the package job then links chrome.dll once more without it and compares. auto
-      # checks until three checks in a row (the step names of build-steps.yml's thinlto job in this
-      # workflow's earlier runs on main, newest first) passed, and once the newest of them is a week
-      # old; a check that found differences starts the count over. Only builds that publish the
-      # cache check it; when the runs cannot be read, the build checks.
-      - name: Plan the ThinLTO cache check
-        id: thinlto-plan
-        env:
-          MODE: ${{ steps.mode.outputs.mode }}
-          PROFILE: ${{ inputs.profile }}
-          THINLTO_CHECK: ${{ inputs.thinlto-check }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          decide() {
-            echo "check=$1" >> "$GITHUB_OUTPUT"
-            echo "ThinLTO cache check: $1 ($2)"
-            echo "ThinLTO cache check: **$1** ($2)" >> "$GITHUB_STEP_SUMMARY"
-          }
-          if [ "$MODE" != write ] || [ "$PROFILE" != official ]; then
-            decide false "only official builds that write the cache publish a ThinLTO cache"
-            exit 0
-          fi
-          case "$THINLTO_CHECK" in
-            always) decide true "asked for"; exit 0 ;;
-            never) decide false "asked not to"; exit 0 ;;
-            auto) ;;
-            *) echo "::error::thinlto-check must be auto, always or never"; exit 1 ;;
-          esac
-          want=3
-          max_age=$((7 * 24 * 3600))
-          if ! workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id) ||
-             ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&status=completed&per_page=40" \
-               --jq '.workflow_runs[].id'); then
-            decide true "the earlier runs could not be read"
-            exit 0
-          fi
-          streak=0
-          newest=
-          for run in $runs; do
-            [ "$run" != "$GITHUB_RUN_ID" ] || continue
-            if ! verdicts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
-                --jq '.jobs[] | select(.name | endswith("Publish the ThinLTO cache")) | .steps[]
-                  | select(.conclusion == "success" and (.name == "ThinLTO cache check passed" or .name == "ThinLTO cache check found differences"))
-                  | [.name, .completed_at] | @tsv'); then
-              decide true "the jobs of run $run could not be read"
-              exit 0
-            fi
-            while IFS=$'\t' read -r name completed; do
-              case "$name" in
-                'ThinLTO cache check passed')
-                  streak=$((streak + 1))
-                  [ -n "$newest" ] || newest=$completed
-                  ;;
-                'ThinLTO cache check found differences') break 2 ;;
-              esac
-            done <<< "$verdicts"
-            [ "$streak" -lt "$want" ] || break
-          done
-          if [ "$streak" -lt "$want" ]; then
-            decide true "$streak of $want checks in a row have passed"
-          elif [ $(($(date +%s) - $(date -d "$newest" +%s))) -gt "$max_age" ]; then
-            decide true "the newest check passed on $newest, over a week ago"
-          else
-            decide false "$streak checks in a row passed, the newest on $newest"
-          fi
-
-      # From zelium's main, whatever commit is built: a branch never supplies the proxy's code.
-      - name: Check out reapi-trust-proxy
-        if: steps.mode.outputs.mode != 'off'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: zeliumhq/zelium
-          ref: main
-          path: zelium
-          sparse-checkout: tools/reapi-trust-proxy
-          persist-credentials: false
-
-      # No Actions cache: its GOCACHE holds compiled packages that go.sum does not check, and a
-      # stage job of an untrusted zelium commit can write main's cache scope.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: steps.mode.outputs.mode != 'off'
-        with:
-          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
-          cache: false
-
-      # For the Windows stages, and for Linux in the cache-N jobs that publish manifests.
-      - name: Build reapi-trust-proxy
-        id: build-proxy
-        if: steps.mode.outputs.mode != 'off'
-        working-directory: zelium/tools/reapi-trust-proxy
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          # go.sum checks what proxy.golang.org sends.
-          for attempt in 1 2 3 4; do
-            go mod download && break
-            [ "$attempt" -lt 4 ] || exit 1
-            echo "::warning::Downloading Go modules failed (attempt $attempt of 4); trying again"
-            sleep $((15 * attempt))
-          done
-          out="$RUNNER_TEMP/reapi-trust-proxy"
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/reapi-trust-proxy.exe" .
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/reapi-trust-proxy" .
-          echo "reapi-trust-proxy from zeliumhq/zelium $(git rev-parse HEAD), $(go version)"
-          sha256sum "$out"/*
-          win_sha=$(sha256sum "$out/reapi-trust-proxy.exe" | awk '{print $1}')
-          linux_sha=$(sha256sum "$out/reapi-trust-proxy" | awk '{print $1}')
-          echo "sha256-windows=$win_sha" >> "$GITHUB_OUTPUT"
-          echo "sha256-linux=$linux_sha" >> "$GITHUB_OUTPUT"
-
-      # A chain of stages can take days, and "Re-run failed jobs" comes later still.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: steps.mode.outputs.mode != 'off'
-        with:
-          name: reapi-trust-proxy
-          path: ${{ runner.temp }}/reapi-trust-proxy/
-          if-no-files-found: error
-          retention-days: 14
-
   # A repro build's compiles (README.md, "Reproducible builds"): warm-helium-shard.yml's shards on the
   # tree this run builds (the Helium this repository pins, zelium's patches whole), each storing
   # what it compiled under this run's slot. One that fails leaves its compiles to the build.
@@ -463,25 +354,22 @@ jobs:
       warm-key: ${{ needs.prepare.outputs.warm-key }}
       slot: ${{ needs.prepare.outputs.repro-slot }}
       zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
-      proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
-      proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
 
-  build:
-    name: Build ${{ matrix.arch }}
+  # One job per architecture, not a matrix: check_packages needs each one's packages-sha256, and a
+  # matrix job's outputs are those of whichever leg finished last.
+  build-x64:
+    name: Build x64
     needs: [prepare, check, cache, repro-shards]
     # After a repro build's shards, whichever of them succeeded; or none, in any other build.
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' &&
-      needs.cache.result == 'success'
-    strategy:
-      matrix:
-        arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
-      fail-fast: false
-    permissions:
+      needs.cache.result == 'success' && needs.prepare.outputs.x64 == 'true'
+    permissions: &build-permissions
       contents: read
-      actions: write  # deletes the tree artifact once packaged
-      # Taken only by build-steps.yml's cache-N jobs, which run none of the build's code: they
-      # sign the stages' cache manifests. The stage jobs keep contents: read.
+      actions: write  # deletes the tree artifact once packaged, and plans the ThinLTO cache check
+      # Taken only by build-steps.yml's cache-N and thinlto jobs, which run none of the build's
+      # code: they sign the stages' cache manifests and the ThinLTO cache. The stage jobs keep
+      # contents: read.
       id-token: write
       attestations: write
     uses: ./.github/workflows/build-steps.yml
@@ -489,7 +377,7 @@ jobs:
     # only to a build that uses the cache, which the cache job allows for a zelium commit on
     # zelium's main alone; the signing credentials only to a release from main, whose commit the
     # cache job checked the same way. Anything else gets them empty.
-    secrets:
+    secrets: &build-secrets
       ZELIUM_CACHE_ENDPOINT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
       ZELIUM_CACHE_CA_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
       ZELIUM_CACHE_CLIENT_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
@@ -504,26 +392,50 @@ jobs:
       WINDOWS_PFX_PASSWORD: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_PASSWORD || '' }}
       EVS_PASSWD: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
     with:
-      arch: ${{ matrix.arch }}
+      arch: x64
       profile: ${{ inputs.profile }}
       zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
       runs-on: ${{ inputs.runner }}
       cache: ${{ needs.cache.outputs.mode }}
-      proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
-      proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
       warm-key: ${{ needs.prepare.outputs.warm-key }}
       cold-link: ${{ inputs.repro }}
       release-build: ${{ inputs.do-release || inputs.release-check }}
       release-check: ${{ inputs.release-check }}
-      thinlto-check: ${{ needs.cache.outputs.thinlto-check }}
+      thinlto-check: ${{ inputs.thinlto-check }}
+      repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
+
+  build-arm64:
+    name: Build arm64
+    needs: [prepare, check, cache, repro-shards]
+    # After a repro build's shards, whichever of them succeeded; or none, in any other build.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' &&
+      needs.cache.result == 'success' && needs.prepare.outputs.arm64 == 'true'
+    permissions: *build-permissions
+    uses: ./.github/workflows/build-steps.yml
+    secrets: *build-secrets
+    with:
+      arch: arm64
+      profile: ${{ inputs.profile }}
+      zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
+      runs-on: ${{ inputs.runner }}
+      cache: ${{ needs.cache.outputs.mode }}
+      warm-key: ${{ needs.prepare.outputs.warm-key }}
+      cold-link: ${{ inputs.repro }}
+      release-build: ${{ inputs.do-release || inputs.release-check }}
+      release-check: ${{ inputs.release-check }}
+      thinlto-check: ${{ inputs.thinlto-check }}
       repro-slot: ${{ inputs.repro && needs.prepare.outputs.repro-slot || '' }}
 
   # The packages start and work on a GitHub-hosted runner (smoke.yml): the portable zip and the
   # installer, each headless with its sandbox. Nothing is published without it.
   smoke:
     name: Smoke test
-    needs: [prepare, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' && !inputs.repro }}
+    needs: [prepare, build-x64, build-arm64]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && !inputs.repro &&
+      (needs.prepare.outputs.x64 != 'true' || needs.build-x64.result == 'success') &&
+      (needs.prepare.outputs.arm64 != 'true' || needs.build-arm64.result == 'success')
     strategy:
       matrix:
         arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
@@ -535,83 +447,100 @@ jobs:
     with:
       arch: ${{ matrix.arch }}
 
-  # Both release modes use this job to attest and verify
-  # the packages. Only the later publish job can write releases.
+  # Both release modes use this job to attest and verify the packages (zelium_ci release
+  # verify-packages): exactly the files of the requested architectures, each the one its build
+  # job's package step reported as packages-sha256 (a job output, which no artifact can rewrite),
+  # and after the attestation, each attested by this workflow on this ref in this run. Only the
+  # later publish job can write releases.
   check_packages:
     name: Verify release package provenance
-    needs: [prepare, build, smoke]
-    # Optional stages of the reusable workflow can be skipped. Require all
-    # three direct dependencies to have succeeded, including the smoke test.
+    needs: [prepare, build-x64, build-arm64, smoke]
+    # Optional stages of the reusable workflow can be skipped. Require every requested build and
+    # the smoke test to have succeeded.
     if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success'
-      && needs.smoke.result == 'success' && (inputs.release-check || inputs.do-release)
-      && !inputs.repro && github.ref == 'refs/heads/main' }}
+      !cancelled() && needs.prepare.result == 'success' && needs.smoke.result == 'success' &&
+      (needs.prepare.outputs.x64 != 'true' || needs.build-x64.result == 'success') &&
+      (needs.prepare.outputs.arm64 != 'true' || needs.build-arm64.result == 'success') &&
+      (inputs.release-check || inputs.do-release) && !inputs.repro && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
-      checksums-sha256: ${{ steps.validate.outputs.digest }}
+      checksums-sha256: ${{ steps.verify.outputs.digest }}
     permissions:
       contents: read
       id-token: write
       attestations: write
+    env:
+      ARCH: ${{ inputs.arch }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: zelium-windows-*
           path: dist
           merge-multiple: true
-      - name: Validate the packages and checksums for every requested architecture
-        id: validate
+      # A release ships a link from a restored ThinLTO cache only after this run compared it with
+      # a link without the cache (build-steps.yml's gate job).
+      - name: Require the ThinLTO cache gate
         env:
-          ARCH: ${{ inputs.arch }}
-          TAG: ${{ needs.prepare.outputs.tag }}
+          X64: ${{ needs.prepare.outputs.x64 }}
+          ARM64: ${{ needs.prepare.outputs.arm64 }}
+          X64_OK: ${{ needs.build-x64.outputs.thinlto-ok }}
+          ARM64_OK: ${{ needs.build-arm64.outputs.thinlto-ok }}
         run: |
+          if { [ "$X64" = true ] && [ "$X64_OK" != true ]; } ||
+              { [ "$ARM64" = true ] && [ "$ARM64_OK" != true ]; }; then
+            echo "::error::The ThinLTO cache gate did not pass (x64: ${X64_OK:-none}, arm64: ${ARM64_OK:-none})"
+            exit 1
+          fi
+      # The digests the build jobs reported, and the arguments of the requested architectures.
+      - name: Collect the build jobs' digests
+        env:
+          X64_SUMS: ${{ needs.build-x64.outputs.packages-sha256 }}
+          ARM64_SUMS: ${{ needs.build-arm64.outputs.packages-sha256 }}
+        run: |
+          printf '%s\n' "$X64_SUMS" "$ARM64_SUMS" > "$RUNNER_TEMP/producer-sums.txt"
           case "$ARCH" in
-            both) arches=(x64 arm64) ;;
-            x64|arm64) arches=("$ARCH") ;;
+            both) echo "ARCH_ARGS=--arch x64 --arch arm64" ;;
+            x64 | arm64) echo "ARCH_ARGS=--arch $ARCH" ;;
             *) exit 1 ;;
-          esac
-          cd dist
-          export LC_ALL=C
-          shopt -s nullglob dotglob
-          files=(*)
-          test "${#files[@]}" -eq "$((4 * ${#arches[@]}))"
-          for arch in "${arches[@]}"; do
-            packages=()
-            for suffix in installer.exe mini-installer.exe windows.zip; do
-              file="zelium_${TAG}_${arch}-$suffix"
-              test -f "$file" && test -s "$file" && test ! -L "$file" || exit 1
-              packages+=("$file")
-            done
-            sums="SHA256SUMS-$arch.txt"
-            test -f "$sums" && test ! -L "$sums" || exit 1
-            sha256sum -- "${packages[@]}" > ../expected
-            tr -d '\r' < "$sums" | cmp ../expected -
-          done
-          sha256sum -- *.exe *.zip > ../SHA256SUMS.txt
-          echo "digest=$(sha256sum ../SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          esac >> "$GITHUB_ENV"
+      # Before anything is attested: the exact set, and the bytes the build jobs reported.
+      - name: Check the packages
+        run: |
+          # shellcheck disable=SC2086 # ARCH_ARGS is a list of arguments
+          python3 "$ZELIUM_CI/zelium_ci" release verify-packages --platform windows --dir dist \
+            --tag "$TAG" $ARCH_ARGS --producer-sums "$RUNNER_TEMP/producer-sums.txt" \
+            --no-attestations > /dev/null
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        id: provenance
         with:
           subject-path: |
             dist/*.exe
             dist/*.zip
+      # The exact signer: main.yml of this repository on this ref (--cert-identity), on a
+      # GitHub-hosted runner, in this run's attempt.
       - name: Verify each installer and archive
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
         run: |
-          for file in dist/*.exe dist/*.zip; do
-            test -f "$file" && test ! -L "$file" || exit 1
-            gh attestation verify "$file" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/main.yml@$GITHUB_REF" \
-              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
-          done
+          # shellcheck disable=SC2086 # ARCH_ARGS is a list of arguments
+          python3 "$ZELIUM_CI/zelium_ci" release verify-packages --platform windows --dir dist \
+            --tag "$TAG" $ARCH_ARGS --producer-sums "$RUNNER_TEMP/producer-sums.txt" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow main.yml --ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" > /dev/null
 
   # GitHub refuses GITHUB_TOKEN a new ref on a commit whose .github/workflows differ from main's,
   # unless a branch or another ref that is not a tag points at that commit already (checked
   # 2026-12-18). main's workflows may change during a build of many hours, so at the start, while
   # this commit is main's newest, refs/zelium-builds/<run id> points at it; the publish job then
-  # tags it and deletes that ref. The refs of runs over 14 days old go here.
+  # tags it and deletes that ref. The refs of runs over 14 days old go here (zelium_ci release
+  # anchor create, which never fails the job).
   anchor:
     name: Hold the commit for the release
     if: inputs.do-release && !inputs.release-check && !inputs.repro && inputs.release-to == 'zelium-windows'
@@ -621,66 +550,67 @@ jobs:
       contents: write
       actions: read  # the age of earlier runs, whose refs it deletes
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
       - name: Point refs/zelium-builds/${{ github.run_id }} at this commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          ref="zelium-builds/$GITHUB_RUN_ID"
-          made=false
-          for attempt in 1 2 3; do
-            if gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/$ref" \
-                -f "sha=$GITHUB_SHA" --silent ||
-              [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/$ref" --jq .object.sha)" = "$GITHUB_SHA" ]; then
-              made=true && break
-            fi
-            sleep $((15 * attempt))
-          done
-          if [ "$made" = true ]; then
-            echo "refs/$ref -> $GITHUB_SHA"
-          else
-            echo "::warning::Could not point refs/$ref at $GITHUB_SHA; if main's workflows change before the release, its tag has to be made by hand (the publish job says how)"
-          fi
-          cutoff=$(($(date +%s) - 14 * 24 * 3600))
-          for old in $(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/zelium-builds/" --jq '.[].ref' || true); do
-            run=${old##*/}
-            [[ "$run" =~ ^[0-9]+$ ]] && [ "$run" != "$GITHUB_RUN_ID" ] || continue
-            # Only a run that is old or gone (404): one that can't be looked up now keeps its ref.
-            if created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .created_at 2>&1); then
-              [ "$(date -d "$created" +%s)" -lt "$cutoff" ] || continue
-            elif [[ "$created" != *"HTTP 404"* ]]; then
-              continue
-            fi
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old" --silent && echo "Deleted $old" || true
-          done
+        run: python3 "$ZELIUM_CI/zelium_ci" release anchor create
 
   publish:
     name: Publish
-    needs: [prepare, build, smoke, check_packages]
+    needs: [prepare, build-x64, build-arm64, smoke, check_packages]
     if: >-
-      ${{ !cancelled() && !failure() && needs.prepare.result == 'success'
-      && needs.build.result == 'success' && needs.smoke.result == 'success'
-      && needs.check_packages.result == 'success' && inputs.do-release && !inputs.release-check && !inputs.repro }}
+      !cancelled() && !failure() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.x64 != 'true' || needs.build-x64.result == 'success') &&
+      (needs.prepare.outputs.arm64 != 'true' || needs.build-arm64.result == 'success') &&
+      needs.smoke.result == 'success' && needs.check_packages.result == 'success' &&
+      inputs.do-release && !inputs.release-check && !inputs.repro
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      ARCH: ${{ inputs.arch }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: zelium-windows-*
           path: dist
           merge-multiple: true
 
+      # The files check_packages verified: the same set and bytes, and checksums of the same
+      # digest.
       - name: Require the exact packages verified after smoke testing
         env:
           EXPECTED: ${{ needs.check_packages.outputs.checksums-sha256 }}
+          X64_SUMS: ${{ needs.build-x64.outputs.packages-sha256 }}
+          ARM64_SUMS: ${{ needs.build-arm64.outputs.packages-sha256 }}
         run: |
-          export LC_ALL=C
-          (cd dist && sha256sum -- *.exe *.zip) > SHA256SUMS.txt
+          printf '%s\n' "$X64_SUMS" "$ARM64_SUMS" > "$RUNNER_TEMP/producer-sums.txt"
+          case "$ARCH" in
+            both) arches=(--arch x64 --arch arm64) ;;
+            x64 | arm64) arches=(--arch "$ARCH") ;;
+            *) exit 1 ;;
+          esac
+          python3 "$ZELIUM_CI/zelium_ci" release verify-packages --platform windows --dir dist \
+            --tag "$TAG" "${arches[@]}" --producer-sums "$RUNNER_TEMP/producer-sums.txt" \
+            --no-attestations --write-sums SHA256SUMS.txt > /dev/null
           printf '%s  SHA256SUMS.txt\n' "$EXPECTED" | sha256sum -c -
 
       - name: Write how to verify the packages
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ZELIUM_SHA: ${{ needs.prepare.outputs.zelium-sha }}
         run: |
           example='<file>'
           for file in dist/*-installer.exe; do
@@ -689,91 +619,30 @@ jobs:
               *) example=${file#dist/} && break ;;
             esac
           done
-          cat > verification.md << EOF
-          ## Build verification
+          python3 "$ZELIUM_CI/zelium_ci" release notes --signer-workflow main.yml \
+            --example "$example" --run-url "$RUN_URL" --kinds 'installer and zip' \
+            --intro "Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION." \
+            --output notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
 
-          Each installer and zip here comes with a signed [SLSA build provenance attestation](https://github.com/$GITHUB_REPOSITORY/attestations)
-          from the GitHub Actions run that built it ([run]($RUN_URL)). To check that a download
-          was built by this repository's workflow from \`$GITHUB_REF\` on a GitHub-hosted runner
-          and has not changed since, with the [GitHub CLI](https://cli.github.com):
-
-          \`\`\`
-          gh attestation verify $example \\
-            --repo $GITHUB_REPOSITORY \\
-            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/main.yml@$GITHUB_REF \\
-            --source-ref $GITHUB_REF --source-digest $GITHUB_SHA \\
-            --deny-self-hosted-runners
-          \`\`\`
-          EOF
-          cat verification.md >> "$GITHUB_STEP_SUMMARY"
-
+      # The tag first (the anchor job's ref lets this run make it even after main's workflows
+      # changed; a tag there already is used only if it is on this commit), then the release on
+      # it, a pre-release, uploaded with --clobber; then every asset this upload did not bring is
+      # removed, and the anchor deleted.
       - name: Publish to this repository
         if: inputs.release-to == 'zelium-windows'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          ZELIUM_SHA: ${{ needs.prepare.outputs.zelium-sha }}
         run: |
-          {
-            echo "Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION."
-            echo
-            cat verification.md
-          } > notes.md
-          # The tag first (the anchor job's ref lets this run make it even after main's workflows
-          # changed), then the release on it. A tag there already is used only if it is on this
-          # commit: one on another (a build of the same zelium from an older commit here) is an error.
-          tag() {
-            local out existing
-            existing=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" \
-                "refs/tags/$TAG" "refs/tags/$TAG^{}" |
-              awk '{ sha = $1 } /\^\{\}$/ { peeled = $1 } END { print (peeled != "" ? peeled : sha) }')
-            if [ "$existing" = "$GITHUB_SHA" ]; then
-              return 0
-            elif [ -n "$existing" ]; then
-              echo "::error::The tag $TAG is on $existing already, not on this build's $GITHUB_SHA"
-              exit 1
-            fi
-            if out=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" \
-                -f "sha=$GITHUB_SHA" 2>&1); then
-              echo "Tagged $GITHUB_SHA as $TAG"
-              return 0
-            fi
-            echo "$out"
-            if [[ "$out" == *"HTTP 403"*"Resource not accessible by integration"* ]]; then
-              echo "::error::GitHub refused this job the tag $TAG on $GITHUB_SHA (HTTP 403): main's .github/workflows differ from this commit's, and no refs/zelium-builds/$GITHUB_RUN_ID points at it. Make the tag with a token that may change workflows, then re-run this job: gh api -X POST repos/$GITHUB_REPOSITORY/git/refs -f ref=refs/tags/$TAG -f sha=$GITHUB_SHA"
-              exit 1
-            fi
-            return 1
-          }
-          publish() {
-            tag || return 1
-            if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-              [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true ] || exit 1
-              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*.exe dist/*.zip SHA256SUMS.txt &&
-                gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md > /dev/null
-            else
-              gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-                --title "Zelium $TAG" --notes-file notes.md dist/*.exe dist/*.zip SHA256SUMS.txt
-            fi
-          }
-          # What the release has to hold afterwards: Remove files of earlier uploads.
-          for file in dist/*.exe dist/*.zip SHA256SUMS.txt; do basename "$file"; done > uploaded.txt
-          # A release created before an upload failed is found the next time.
-          for attempt in 1 2 3 4; do
-            publish && break
-            [ "$attempt" -lt 4 ] || exit 1
-            echo "::warning::Publishing failed (attempt $attempt of 4); trying again"
-            sleep $((15 * attempt))
-          done
-          # The tag is there: the anchor job's ref has done its job.
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/zelium-builds/$GITHUB_RUN_ID" --silent 2> /dev/null; then
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/zelium-builds/$GITHUB_RUN_ID" --silent ||
-              echo "::warning::Could not delete refs/zelium-builds/$GITHUB_RUN_ID"
-          fi
+          python3 "$ZELIUM_CI/zelium_ci" release publish dist/*.exe dist/*.zip SHA256SUMS.txt \
+            --tag "$TAG" --target "$GITHUB_SHA" --title "Zelium $TAG" --notes-file notes.md \
+            --prerelease true --existing reuse-prerelease --prune-prefix '' \
+            --anchor-run-id "$GITHUB_RUN_ID"
 
-      # ZELIUM_REPO_TOKEN is only for this step and the next: zeliumhq/zelium is public, and only
-      # writing to its releases takes a token.
+      # ZELIUM_REPO_TOKEN is only for this step: zeliumhq/zelium is public, and only writing to its
+      # releases takes a token. The Windows files of its dev pre-release under stable names; the
+      # Windows files this upload did not bring (an architecture this build did not make) are
+      # removed, the other platforms' left alone.
       - name: Publish to zelium's dev pre-release
         if: inputs.release-to == 'zelium-dev'
         env:
@@ -783,64 +652,6 @@ jobs:
             echo "::error::Set the secret ZELIUM_REPO_TOKEN to a token that can write to zeliumhq/zelium's releases"
             exit 1
           fi
-          shopt -s nullglob
-          files=()
-          for file in dist/zelium_*-installer.exe dist/zelium_*-windows.zip; do
-            case "$file" in *-mini-installer.exe) continue ;; esac
-            # zelium_<version>-<commit>_<cpu>-installer.exe -> zelium-dev-windows-<cpu>-installer.exe
-            name=$(basename "$file" | sed -E 's/^zelium_[^_]+_([a-z0-9]+)-(installer\.exe|windows\.zip)$/zelium-dev-windows-\1-\2/')
-            name=${name/-windows.zip/.zip}
-            cp "$file" "$name"
-            files+=("$name")
-          done
-          [ ${#files[@]} -gt 0 ] || { echo "::error::no packages"; exit 1; }
-          sha256sum "${files[@]}" > zelium-dev-windows-SHA256SUMS.txt
-          for attempt in 1 2 3 4; do
-            gh release upload dev -R zeliumhq/zelium --clobber "${files[@]}" \
-              zelium-dev-windows-SHA256SUMS.txt && break
-            [ "$attempt" -lt 4 ] || exit 1
-            echo "::warning::Uploading to the dev release failed (attempt $attempt of 4); trying again"
-            sleep $((15 * attempt))
-          done
-          printf '%s\n' "${files[@]}" zelium-dev-windows-SHA256SUMS.txt > uploaded.txt
-
-      # gh release upload --clobber replaces the files of the same name and leaves the others: a
-      # file of an earlier upload that this one does not have (an architecture this build did not
-      # make) would stay beside checksums that do not list it. Whatever this upload did not bring
-      # goes; in zelium's dev pre-release, only among its Windows files.
-      - name: Remove files of earlier uploads
-        env:
-          RELEASE_TO: ${{ inputs.release-to }}
-          OWN_TOKEN: ${{ github.token }}
-          DEV_TOKEN: ${{ inputs.release-to == 'zelium-dev' && secrets.ZELIUM_REPO_TOKEN || '' }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          case "$RELEASE_TO" in
-            zelium-windows) export GH_TOKEN=$OWN_TOKEN; repo=$GITHUB_REPOSITORY tag=$TAG prefix= ;;
-            zelium-dev) export GH_TOKEN=$DEV_TOKEN; repo=zeliumhq/zelium tag=dev prefix=zelium-dev-windows- ;;
-            *) echo "::error::unknown release-to '$RELEASE_TO'"; exit 1 ;;
-          esac
-          if ! [ -s uploaded.txt ]; then
-            echo "::error::The publish step left no list of what it uploaded"
-            exit 1
-          fi
-          prune() {
-            local names name
-            names=$(gh release view "$tag" -R "$repo" --json assets --jq '.assets[].name') || return 1
-            while IFS= read -r name; do
-              case "$name" in
-                '') continue ;;
-                "$prefix"*) ;;
-                *) continue ;;
-              esac
-              ! grep -qxF -- "$name" uploaded.txt || continue
-              gh release delete-asset "$tag" "$name" -R "$repo" --yes || return 1
-              echo "Removed $name, which this upload did not replace"
-            done <<< "$names"
-          }
-          for attempt in 1 2 3 4; do
-            prune && break
-            [ "$attempt" -lt 4 ] || exit 1
-            echo "::warning::Removing earlier files from $repo's $tag failed (attempt $attempt of 4); trying again"
-            sleep $((15 * attempt))
-          done
+          python3 "$ZELIUM_CI/zelium_ci" release dev-assets --platform windows --dir dist --out dev
+          python3 "$ZELIUM_CI/zelium_ci" release publish dev/* --repo zeliumhq/zelium --tag dev \
+            --no-tag --existing reuse --prune-prefix zelium-dev-windows-

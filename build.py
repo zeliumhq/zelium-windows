@@ -10,22 +10,26 @@ added after Helium's patches and before Helium's substitutions, then builds the 
     python build.py [--profile official|fast] [--zelium DIR] [-j N] [--arm]
 
 In CI (--ci START), a run stops before the job's time is up and exits with 42; the next stage
-continues in the same tree (see .github/actions/stage and zelium_windows/stage.py).
+continues in the same tree (see .github/actions/stage and zelium_windows/stage.py). The stage
+action runs it under zelium_ci's `cache run`, and it reports what the action needs through
+ZELIUM_CHILD_OUTPUT, never GITHUB_OUTPUT (zelium_windows/ci.py).
 
 With --warm SHARD/SHARDS (the remote cache's warm-up for a newer Helium,
 .github/workflows/warm-helium-shard.yml), zelium's patches go in file by file, as far as they apply
-(zelium_windows/warm.py), and the build compiles only this shard's share of the compiles; a
-compile that fails is reported, not fatal. With --warm-exact as well (a reproducibility build's
-shards, main.yml's repro), zelium's patches go in whole, as a build applies them: the shard compiles
-exactly what the build will.
+(zelium_ci.warm), and the build compiles only this shard's share of the compiles; a compile that
+fails is reported, not fatal. With --warm-exact as well (a reproducibility build's shards, main.yml's
+repro), zelium's patches go in whole, as a build applies them: the shard compiles exactly what the
+build will.
 
-With ZELIUM_REMOTE_CACHE=read|write and SISO_REAPI_ADDRESS set to reapi-trust-proxy, siso looks
-results up in zelium's remote cache and runs every step itself (zelium_windows/remote_cache.py).
+With ZELIUM_REMOTE_CACHE=read|write and SISO_REAPI_ADDRESS set to reapi-trust-proxy (as `cache run`
+sets them), siso looks results up in zelium's remote cache and runs every step itself
+(zelium_ci.siso).
 
 With ZELIUM_THINLTO_SLOT set (the stage action, for the official x64 build with the remote cache),
 the linker's ThinLTO cache that an earlier build left is unpacked into the tree once, and marked
-before each stage builds, so that the stage action can tell which entries this build used
-(zelium_windows/thinlto.py).
+before each stage of a build that writes the remote cache, so that the stage that finishes can
+pack the entries the build used; that stage also compares the link with one without the cache
+when the plan asks for it and the job has the time (zelium_windows/ci.py, zelium_ci.thinlto).
 """
 
 import argparse
@@ -38,19 +42,26 @@ import sys
 import time
 from pathlib import Path
 
-# Puts helium-windows and helium-chromium/utils on sys.path.
+# Puts helium-windows, helium-chromium/utils and zelium's CI package on sys.path.
 import zelium_windows  # pylint: disable=unused-import
-from zelium_windows import (ZELIUM_DIR, branding, gn_args, patching, pgo, remote_cache, retry,
-                            stage, strings, thinlto, warm)
+from zelium_windows import (ROOT_DIR, WINDOWS_PATCHES, ZELIUM_DIR, branding, ci,
+                            helium_downloads, patching, pgo, profiles, stage, strings)
+from zelium_ci import gn_args, platforms, siso, warm
 
 # pylint: disable=wrong-import-order
 from scripts import DOWNLOAD_CACHE, OUT_DIR, SOURCE_TREE, gn, remoteexec, source  # helium-windows
 from scripts.toolchain import make_tmp_paths  # helium-windows
 from _common import USE_REGISTRY, ExtractorEnum  # helium-chromium/utils
 
-# GitHub stops a job after 6 hours. The build stops 45 minutes before that, leaving time to pack
-# the tree and upload it for the next stage (the stage action sets ZELIUM_STAGE_SECONDS).
-_CI_STAGE_SECONDS = float(os.environ.get('ZELIUM_STAGE_SECONDS') or (6 * 60 - 45) * 60)
+# GitHub stops a job after ZELIUM_JOB_MINUTES (6 hours). The build stops 45 minutes before that,
+# leaving time to stop siso (5 minutes at most, see zelium_windows/stage.py), pack the tree and
+# upload it, twice if need be: on a 4-core windows-2025 a third of a build, 26 GB, packed into
+# 4.7 GB in 5 minutes and uploaded in under one, and a whole official tree takes some 15 minutes.
+# ZELIUM_STAGE_SECONDS sets another deadline, in seconds from the job's start.
+_CI_STAGE_SECONDS = float(os.environ.get('ZELIUM_STAGE_SECONDS') or
+                          (int(os.environ.get('ZELIUM_JOB_MINUTES') or 360) - 45) * 60)
+
+ADAPTER = platforms.get('windows')
 
 # Zelium does not ship chromedriver, which helium-windows also builds.
 TARGETS = ('chrome', 'setup', 'mini_installer')
@@ -87,7 +98,7 @@ def parse_args():
     parser.add_argument('--ci', type=int, metavar='START',
                         help='Unix time the CI job started; stop in time and exit with 42')
     parser.add_argument('--arm', action='store_true', help='Build for ARM64')
-    parser.add_argument('--profile', choices=gn_args.PROFILES, default='official',
+    parser.add_argument('--profile', choices=profiles.PROFILES, default='official',
                         help='GN configuration. Default: %(default)s')
     parser.add_argument('--zelium', type=Path, default=ZELIUM_DIR,
                         help='zeliumhq/zelium checkout. Default: %(default)s')
@@ -130,7 +141,7 @@ def prepare_source(args, revision):
     DOWNLOAD_CACHE.mkdir(parents=True, exist_ok=True)
 
     # The Chromium archive is 2.5 GB from a CDN that breaks off now and then.
-    retry.helium_downloads()
+    helium_downloads.retry_failures()
     source.fetch(args.tarball, args.arm, {
         ExtractorEnum.SEVENZIP: args.sevenz_path,
         ExtractorEnum.WINRAR: args.winrar_path,
@@ -142,8 +153,12 @@ def prepare_source(args, revision):
     # substitutions (which zelium's patches are not written against).
     patch_bin = source._PATCH_BIN  # pylint: disable=protected-access
     if args.warm and not args.warm_exact:
-        warm.apply_zelium(SOURCE_TREE, args.zelium, patch_bin,
-                          SOURCE_TREE.parent / 'zelium-warm.json')
+        try:
+            warm.apply(SOURCE_TREE, warm.zelium_layers(args.zelium, [
+                ('zelium-windows', WINDOWS_PATCHES, ROOT_DIR / 'chromium')
+            ]), report_path=SOURCE_TREE.parent / 'zelium-warm.json', patch_bin=patch_bin)
+        except warm.WarmError as error:
+            sys.exit(f'error: {error}')
     else:
         patching.apply_zelium(SOURCE_TREE, args.zelium, patch_bin)
 
@@ -187,20 +202,44 @@ def default_jobs():
 
 
 def remote_cache_mode():
-    """ZELIUM_REMOTE_CACHE: None, 'read' or 'write'. Exits on a setting siso cannot use."""
-    try:
-        return remote_cache.mode()
-    except remote_cache.RemoteCacheError as error:
-        sys.exit(f'error: {error}')
+    """ZELIUM_REMOTE_CACHE as `cache run` sets it: 'off', 'read' or 'write'; with read and write,
+    SISO_REAPI_ADDRESS is reapi-trust-proxy on loopback. Exits on a setting siso cannot use."""
+    mode = (os.environ.get('ZELIUM_REMOTE_CACHE') or 'off').strip().lower()
+    if mode not in siso.MODES:
+        sys.exit(f'error: ZELIUM_REMOTE_CACHE is {mode!r}; expected one of {", ".join(siso.MODES)}')
+    if mode != 'off':
+        try:
+            siso.check_address(os.environ.get('SISO_REAPI_ADDRESS', ''), ADAPTER.proxy_address)
+        except siso.SisoError as error:
+            sys.exit(f'error: ZELIUM_REMOTE_CACHE={mode} needs reapi-trust-proxy in '
+                     f'SISO_REAPI_ADDRESS: {error}')
+    return mode
+
+
+def args_gn():
+    return (OUT_DIR / 'args.gn').read_text(encoding='utf-8')
 
 
 def check_remote_cache_args():
     """Exits unless OUT_DIR's args.gn builds with the remote cache. Also for a tree that a
-    previous stage configured: the cache only works with what remote_cache expects."""
+    previous stage configured: the cache only works with what zelium_ci.siso expects."""
     try:
-        remote_cache.check_gn_args(
-            gn_args.parse((OUT_DIR / 'args.gn').read_text(encoding='utf-8')))
-    except remote_cache.RemoteCacheError as error:
+        siso.check_gn_args(gn_args.parse(args_gn()), require=ADAPTER.cache_gn_args)
+    except (gn_args.GnArgsError, siso.SisoError) as error:
+        sys.exit(f'error: {error}')
+
+
+def siso_flags(cache, jobs):
+    """siso's flags for the remote cache in mode cache, with jobs as -local_jobs (zelium_ci.siso);
+    none for a tree that does not build with use_remoteexec and no cache"""
+    if cache == 'off' and not siso.uses_remoteexec(args_gn()):
+        return []
+    # A tree that an earlier stage configured for the cache, built without it, runs offline.
+    instance = os.environ.get('SISO_REAPI_INSTANCE') or ADAPTER.siso_instance
+    try:
+        return siso.flags(cache, os.environ.get('SISO_REAPI_ADDRESS'), instance,
+                          address_kind=ADAPTER.proxy_address, jobs=jobs)
+    except siso.SisoError as error:
         sys.exit(f'error: {error}')
 
 
@@ -214,17 +253,17 @@ def warm_targets(args):
                        stdout=out, check=True)
     try:
         with open(graph, encoding='utf-8') as stream:
-            mine, stats = warm.pick(stream, shard, shards)
+            mine, stats = warm.pick(stream, shard, shards, ADAPTER)
     except warm.WarmError as error:
         sys.exit(f'error: {error}')
     except (KeyError, TypeError, ValueError) as error:
-        sys.exit(f'error: siso\'s graph is not what zelium_windows/warm.py reads: {error!r}')
+        sys.exit(f'error: siso\'s graph is not what zelium_ci.warm reads: {error!r}')
     finally:
         graph.unlink(missing_ok=True)
     (SOURCE_TREE.parent / 'zelium-warm-stats.json').write_text(json.dumps(stats) + '\n',
                                                            encoding='utf-8')
     print(f'{stats["compiles"]} compiles in the {stats["steps"]} steps of '
-          f'{", ".join(warm.ROOTS)}; shard {shard} of {shards} takes {len(mine)}', flush=True)
+          f'{", ".join(ADAPTER.roots)}; shard {shard} of {shards} takes {len(mine)}', flush=True)
     print('compiles per shard: ' + ' '.join(str(c) for c in stats['shard_compiles']), flush=True)
     warm.write_ninja(OUT_DIR, mine)
     # -k 0: a compile that fails (a file of which zelium's patch went in, but not that of a
@@ -232,15 +271,15 @@ def warm_targets(args):
     return ('zelium_warm',), ['-f', 'zelium_warm.ninja', '-k', '0']
 
 
-def build(args, cache):
-    """Runs siso: to the end, or in CI until the stage's time is up (then exits with 42)."""
+def build(args, cache, stage_seconds=_CI_STAGE_SECONDS):
+    """Runs siso: to the end, or in CI until stage_seconds into the job. Whether it finished: in
+    CI False when the time ran out (siso saved its state for the next stage)."""
     jobs = args.thread_count or os.environ.get('ZELIUM_BUILD_JOBS') or default_jobs()
     jobs = str(jobs) if jobs else None
-    siso_args = []
     targets = TARGETS
-    if cache:
-        # -local_jobs instead of -j, which autoninja turns into -remote_jobs with use_remoteexec.
-        siso_args = remote_cache.siso_flags(cache, jobs)
+    # -local_jobs instead of -j, which autoninja turns into -remote_jobs with use_remoteexec.
+    siso_args = siso_flags(cache, jobs)
+    if siso_args:
         jobs = None
     if args.warm:
         targets, warm_args = warm_targets(args)
@@ -250,22 +289,38 @@ def build(args, cache):
             stage.autoninja(targets, jobs, None, siso_args)
         else:
             gn.autoninja(targets, jobs)
-        return
+        return True
 
-    timeout = int(_CI_STAGE_SECONDS - (int(time.time()) - args.ci))
+    timeout = int(stage_seconds - (int(time.time()) - args.ci))
     print(f'{timeout} seconds left for the build in this stage; siso state: '
           f'{stage.describe_state()}', flush=True)
     if timeout <= 0:
-        sys.exit(42)
+        return False
     # Not gn.autoninja(..., timeout): its stop cuts siso short of saving its state (see stage.py).
     try:
         stage.autoninja(targets, jobs, timeout, siso_args)
+    except SystemExit as stop:
+        if stop.code != 42:
+            raise
+        return False
     except subprocess.CalledProcessError as error:
         if not args.warm:
             raise
         # What did compile is in the cache all the same; siso listed the failures above.
-        print(f'::warning title=Warm-up::some compiles of shard {args.warm[0]} failed (siso '
-              f'exited with {error.returncode}); the rest are in the cache', flush=True)
+        print(f'Warm-up: some compiles of shard {args.warm[0]} failed (siso exited with '
+              f'{error.returncode}); the rest are in the cache', flush=True)
+    return True
+
+
+def relink(args, cache):
+    """build() for a comparison's link: False when it did not finish, also when it failed"""
+    def run(stage_seconds):
+        try:
+            return build(args, cache, stage_seconds)
+        except subprocess.CalledProcessError as error:
+            print(f'The build failed: {error}', flush=True)
+            return False
+    return run
 
 
 def main():
@@ -274,7 +329,7 @@ def main():
     revision = zelium_revision(args.zelium)
     make_tmp_paths()  # ninja fails without TMP and TEMP, on a fresh runner too
     print(f'zelium {revision}, profile {args.profile}, {"arm64" if args.arm else "x64"}, '
-          f'remote cache: {cache or "off"}', flush=True)
+          f'remote cache: {cache}', flush=True)
 
     # A CI stage after the first resumes the previous stage's tree.
     if not args.ci or not (SOURCE_TREE / 'BUILD.gn').exists():
@@ -289,25 +344,36 @@ def main():
     if args.ci and _PATH_STAMP.is_file():
         prepared = _PATH_STAMP.read_text(encoding='utf-8').strip()
         if prepared != str(SOURCE_TREE):
-            print(f'::warning::The tree was prepared in {prepared} and continues in {SOURCE_TREE}; '
+            print(f'warning: The tree was prepared in {prepared} and continues in {SOURCE_TREE}; '
                   'siso will rebuild most of it', flush=True)
 
     if not args.ci or not OUT_DIR.exists():
         # Before OUT_DIR exists: a later CI stage takes an existing OUT_DIR as configured.
         try:
-            gn_text = gn_args.windows_args(args.arm, args.profile)
+            gn_text = profiles.windows_args(args.arm, args.profile)
         except pgo.PgoProfileError as error:
             pgo.github_error(str(error))
             sys.exit(f'error: {error}')
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         (OUT_DIR / 'args.gn').write_text(gn_text, encoding='utf-8')
-    if cache:
+    if cache != 'off':
         check_remote_cache_args()
     if not args.ci or not (OUT_DIR / 'build.ninja').exists():
         gn.gen()
     if not args.warm:
-        thinlto.before_build(OUT_DIR)
-    build(args, cache)
+        ci.before_build(OUT_DIR)
+    finished = build(args, cache)
+    if not args.ci:
+        return
+    if args.warm:
+        ci.report({'finished': 'true' if finished else 'false'})
+    elif not finished:
+        ci.stopped(OUT_DIR)
+    else:
+        # The comparison's links read the cache but never write to it.
+        finished = ci.finish(OUT_DIR, ROOT_DIR / 'thinlto-check',
+                             relink(args, 'read' if cache == 'write' else cache))
+    sys.exit(0 if finished else 42)
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ published sha256):
      meets zelium's changes.
 
 Nothing is compiled. It needs Python 3.10+, zstd and GNU patch on PATH. A download that breaks
-off or comes out wrong is read again (zelium_windows/retry.py).
+off or comes out wrong is read again (zelium_ci.retry).
 
     tools/patch_check.py [--zelium DIR] [--cache DIR] [--keep DIR] [--no-strings]
 """
@@ -45,7 +45,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # pylint: disable=wrong-import-position
 from zelium_windows import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR, WINDOWS_PATCHES, ZELIUM_DIR
-from zelium_windows import retry, strings
+from zelium_windows import strings
+from zelium_ci import retry
 from zelium_windows.patching import PatchError, apply_zelium, read_series, touched_files
 
 import downloads  # helium-chromium/utils

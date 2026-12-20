@@ -1,0 +1,62 @@
+name: Load zelium's CI package
+description: >-
+  Check out ci/ and tools/reapi-trust-proxy/ of the zeliumhq/zelium commit that this repository's
+  zelium submodule pins (git rev-parse HEAD:zelium in the workspace's checkout) into
+  $RUNNER_TEMP/zelium-ci, and point ZELIUM_CI at its ci/ and ZELIUM_CI_ROOT at the checkout. The
+  zelium being built (zelium-ref, zelium-sha) never supplies this code.
+outputs:
+  root:
+    description: The checkout, with ci/ and tools/reapi-trust-proxy/ in it
+    value: ${{ steps.load.outputs.root }}
+  sha:
+    description: The zelium commit it is of
+    value: ${{ steps.load.outputs.sha }}
+runs:
+  using: composite
+  steps:
+    # From the commit the workflow runs at: the gitlink in its tree, not the submodule's working
+    # tree, which a checkout of another zelium may have filled. A fresh directory each time, and
+    # the commit checked after the fetch.
+    - id: load
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha=$(git -C "$GITHUB_WORKSPACE" rev-parse --verify --quiet HEAD:zelium || true)
+        entry=$(git -C "$GITHUB_WORKSPACE" ls-tree HEAD zelium)
+        if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || [ "$entry" != "160000 commit $sha"$'\t'zelium ]; then
+          echo "::error::The checkout in $GITHUB_WORKSPACE pins no zelium submodule (HEAD:zelium)"
+          exit 1
+        fi
+        temp=$RUNNER_TEMP
+        if command -v cygpath > /dev/null; then
+          temp=$(cygpath -u "$RUNNER_TEMP")
+        fi
+        root="$temp/zelium-ci"
+        rm -rf "$root"
+        git init -q "$root"
+        git -C "$root" remote add origin https://github.com/zeliumhq/zelium.git
+        git -C "$root" sparse-checkout set ci tools/reapi-trust-proxy
+        for attempt in 1 2 3 4; do
+          git -C "$root" -c protocol.version=2 fetch -q --no-tags --depth 1 origin "$sha" && break
+          [ "$attempt" -lt 4 ] || exit 1
+          echo "::warning::Fetching zelium $sha failed (attempt $attempt of 4); trying again"
+          sleep $((15 * attempt))
+        done
+        git -C "$root" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+        if [ "$(git -C "$root" rev-parse HEAD)" != "$sha" ] ||
+            ! [ -f "$root/ci/zelium_ci/__main__.py" ] ||
+            ! [ -f "$root/tools/reapi-trust-proxy/go.mod" ]; then
+          echo "::error::zelium $sha has no CI package (ci/zelium_ci) and reapi-trust-proxy"
+          exit 1
+        fi
+        if command -v cygpath > /dev/null; then
+          root=$(cygpath -w "$root")
+          ci="$root\\ci"
+        else
+          ci="$root/ci"
+        fi
+        echo "root=$root" >> "$GITHUB_OUTPUT"
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        echo "ZELIUM_CI=$ci" >> "$GITHUB_ENV"
+        echo "ZELIUM_CI_ROOT=$root" >> "$GITHUB_ENV"
+        echo "zelium's CI package: zeliumhq/zelium $sha in $root"

@@ -1,16 +1,21 @@
 # Copyright 2026 The zelium Authors
 # You can use, redistribute, and/or modify this source code under
 # the terms of the GPL-3.0 license that can be found in the LICENSE file.
-"""GN args of the Windows build: helium-windows' own, with a build profile over them.
+"""The build profiles: helium-windows' own GN args, with a profile over them.
 
 `official` is Helium's release configuration as helium-windows writes it (is_official_build,
 ThinLTO, PGO), without debug info, and with Chromium's PGO profile when Helium publishes none
 (see pgo.py). `fast` is for checking that zelium builds on Windows at all: no LTO, no PGO, no
 symbols, not a component build, so setup.exe and the mini installer still package it. It is not
 for release.
+
+The args are merged as zelium_ci.gn_args does for Windows: an arg stays where it was first set,
+`name=value`, so that an unchanged args.gn stays byte for byte the same.
 """
 
 import os
+
+from zelium_ci import gn_args
 
 from . import pgo
 
@@ -42,23 +47,9 @@ _FAST = {
 UPDATER_ENV = ('WINSPARKLE_ED_KEY', 'WINSPARKLE_AUTHENTICODE_ORG')
 
 
-def parse(text):
-    """Returns the key = value assignments of args.gn text, in order, without comments"""
-    args = {}
-    for line in text.splitlines():
-        line = line.split('#', 1)[0].strip()
-        if line:
-            key, _, value = line.partition('=')
-            args[key.strip()] = value.strip()
-    return args
-
-
 def merge(*layers):
-    """Merges args.gn texts or dicts by key; later ones win (GN rejects a second assignment)"""
-    args = {}
-    for layer in layers:
-        args.update(parse(layer) if isinstance(layer, str) else layer)
-    return ''.join(f'{key}={value}\n' for key, value in args.items())
+    """args.gn text of layers (texts or dicts), merged the Windows way: later values win"""
+    return gn_args.format_args(gn_args.merge(*layers, order='first'), style='compact')
 
 
 def windows_args(arm, profile):
@@ -75,7 +66,7 @@ def windows_args(arm, profile):
     # dev=False also downloads Helium's PGO profile, when there is one.
     helium = gn.args(arm, dev=profile != 'official')
     if profile == 'official':
-        flags = pgo.official_args(arm, parse(helium), SOURCE_TREE)
+        flags = pgo.official_args(arm, gn_args.parse(helium), SOURCE_TREE)
         if not arm:
             # Keep PGO and ThinLTO. LLD can order equally weighted functions by the
             # order of profile records, changing chrome.dll across x64 builds.

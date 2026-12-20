@@ -18,8 +18,15 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
+      # build-steps.yml is what the chain.py of the zelium commit the submodule pins writes.
       - name: Check that build-steps.yml is generated
-        run: python3 tools/gen_build_steps.py --check
+        run: >-
+          python3 "$ZELIUM_CI/zelium_ci" chain --platform windows --check
+          --output .github/workflows/build-steps.yml
+          --pins '.github/workflows/*.yml' --pins '.github/actions/*/action.yml'
 
       - name: Compile the Python scripts
         run: python3 -m py_compile build.py package.py tools/*.py zelium_windows/*.py tests/*.py
@@ -27,7 +34,7 @@ jobs:
       - name: Python tests
         run: python3 -m unittest discover -s tests
 
-      # The scripts the composite actions dot-source; the runner has pwsh.
+      # The scripts the composite actions run; the runner has pwsh.
       - name: Parse the PowerShell scripts
         shell: pwsh
         run: |
@@ -43,22 +50,21 @@ jobs:
           }
           if ($failed) { exit 1 }
 
-      # download-actionlint.bash fetches the release once, with no retry of its own.
+      # The release's Linux binary, checked against the SHA-256 that its checksums file lists
+      # (actionlint_1.7.12_checksums.txt) before it runs.
       - name: actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
-          script="$RUNNER_TEMP/download-actionlint.bash"
-          for attempt in 1 2 3 4; do
-            if curl -sSfL --retry 3 --retry-all-errors -o "$script" \
-                https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash &&
-              bash "$script" 1.7.12; then
-              break
-            fi
-            [ "$attempt" -lt 4 ] || exit 1
-            echo "::warning::Downloading actionlint failed (attempt $attempt of 4); trying again"
-            rm -f actionlint
-            sleep $((15 * attempt))
-          done
-          ./actionlint -color
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          python3 "$ZELIUM_CI/zelium_ci" retry --what 'Downloading actionlint' -- \
+            curl -sSfL -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v$VERSION/actionlint_${VERSION}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$SHA256" "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" -color
 
   # zeliumhq/zelium is public: no secret.
   patches:
@@ -70,6 +76,10 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
+      # zelium's main in the submodule's path, as main.yml builds it by default.
       - name: Check out zelium
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

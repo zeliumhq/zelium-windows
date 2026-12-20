@@ -8,8 +8,9 @@
         --chromium-version 159.0.8154.58 [--legacy]
 
 DIR holds the build's zelium_<version>-<commit>_<cpu>-windows.zip and -installer.exe. Each is
-checked for what zelium ships in it and started with tools/smoke.py (headless, with the sandbox,
-DevTools, chrome://version, a local page, 30 s alive, a clean exit):
+checked for what zelium ships in it and started with the smoke test of zelium's CI package
+(ci/smoke.py of ZELIUM_CI's parent: headless, with the sandbox, DevTools, chrome://version, a local
+page, 30 s alive, a clean exit):
 
 1. the portable zip, unpacked: its files, and chrome.exe's version resource (the product's name
    and Helium's version);
@@ -17,7 +18,8 @@ DevTools, chrome://version, a local page, 30 s alive, a clean exit):
    under %LOCALAPPDATA% and its entry among the installed programs.
 
 Runs both and fails at the end if either failed; writes a table to GITHUB_STEP_SUMMARY. The mini
-installer is setup.exe with the same archive, which the installer runs too.
+installer is setup.exe with the same archive, which the installer runs too. The installer and the
+browser run without the job's tokens and the runner's file commands (zelium_ci.gha.untrusted_env).
 """
 
 import argparse
@@ -33,7 +35,12 @@ import zipfile
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SMOKE = ROOT_DIR / 'tools' / 'smoke.py'
+# zelium's CI package: the one the zelium-ci action loaded, else the submodule's.
+CI_DIR = Path(os.environ.get('ZELIUM_CI') or ROOT_DIR / 'zelium' / 'ci').resolve()
+SMOKE = CI_DIR / 'smoke.py'
+sys.path.insert(0, str(CI_DIR))
+
+from zelium_ci import gha  # noqa: E402  pylint: disable=wrong-import-position
 
 # What the browser loads at its start, in the zip's folder and in an installation's version folder.
 PORTABLE_FILES = ('chrome.exe', 'chrome.dll', 'chrome_elf.dll', 'resources.pak',
@@ -157,7 +164,8 @@ def installer(args, checks):
     print(f'::group::installer: {setup.name} /S', flush=True)
     start = time.monotonic()
     try:
-        status = subprocess.run([str(setup), '/S'], timeout=900, check=False).returncode
+        status = subprocess.run([str(setup), '/S'], timeout=900, check=False,
+                                env=gha.untrusted_env()).returncode
     except subprocess.TimeoutExpired:
         status = 'a timeout after 900 s'
     print('::endgroup::', flush=True)

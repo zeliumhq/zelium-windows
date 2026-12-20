@@ -2,7 +2,7 @@ name: Package Zelium
 description: >-
   Sign the build when signing credentials are given, make the installer, the mini installer and
   the portable zip, and upload them as the artifact zelium-windows-<arch>. Without credentials
-  the packages are unsigned.
+  the packages are unsigned. Expects prepare-environment's ZELIUM_ROOT and ZELIUM_CI.
 inputs:
   arch:
     description: x64 or arm64
@@ -38,10 +38,14 @@ inputs:
     description: castLabs EVS password; VMP signing is skipped without it
     default: ''
 outputs:
-  packaged:
-    description: 'true once the packages are uploaded'
+  packages-sha256:
+    description: >-
+      The packages' sha256sum lines, once they are uploaded; empty when they are not. main.yml
+      requires each package it publishes to be the one of this job's line.
     # outcome, not conclusion: the first upload's conclusion is success even when it failed.
-    value: ${{ steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success' }}
+    value: >-
+      ${{ (steps.upload.outcome == 'success' || steps.upload-retry.outcome == 'success') &&
+      steps.hash.outputs.sums || '' }}
 runs:
   using: composite
   steps:
@@ -56,14 +60,10 @@ runs:
       shell: pwsh
       working-directory: ${{ runner.temp }}
       run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
         $dlib = "$env:RUNNER_TEMP\Microsoft.ArtifactSigning.Client\bin\x64\Azure.CodeSigning.Dlib.dll"
-        Invoke-WithRetry 'Installing the Azure signing client' {
-          # nuget may take what a failed attempt left for an installed package.
-          Remove-Item -Recurse -Force Microsoft.ArtifactSigning.Client -ErrorAction SilentlyContinue
-          nuget install Microsoft.ArtifactSigning.Client -Version 1.0.128 -ExcludeVersion -NonInteractive
-          if (-not $LASTEXITCODE -and -not (Test-Path $dlib)) { throw "nuget left no $dlib" }
-        }
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') retry --what 'Installing the Azure signing client' `
+          '--' pwsh -NoProfile -NonInteractive -File (Join-Path $env:GITHUB_ACTION_PATH 'signing-client.ps1')
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         "AZURE_SIGNING_DLIB=$dlib" >> $env:GITHUB_ENV
 
     - name: Write the signing certificate
@@ -83,12 +83,11 @@ runs:
       env:
         EVS_PASSWD: ${{ inputs.evs-passwd }}
       run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
         $name = if ($env:EVS_PASSWD) { 'requirements-evs.txt' } else { 'requirements.txt' }
         $requirements = Join-Path $env:GITHUB_ACTION_PATH $name
-        Invoke-WithRetry 'Installing Python packages' {
-          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
-        }
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') retry --what 'Installing Python packages' `
+          '--' python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
+        exit $LASTEXITCODE
 
     - name: Package
       id: package
@@ -106,8 +105,28 @@ runs:
         EVS_PASSWD: ${{ inputs.evs-passwd }}
         ZELIUM_ARCH: ${{ inputs.arch }}
       run: |
-        python package.py --arch $env:ZELIUM_ARCH
+        python package.py --arch $env:ZELIUM_ARCH --output-dir helium-windows\build\packages
+        exit $LASTEXITCODE
+
+    # The sha256sum lines of the installer, the mini installer and the zip, which main.yml checks
+    # every package it attests and publishes against: a job output, which no other job and no
+    # artifact can change.
+    - name: Hash the packages
+      id: hash
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}\helium-windows\build\packages
+      run: |
+        $files = @(Get-ChildItem -File -Filter 'zelium_*' | Where-Object Extension -in '.exe', '.zip' |
+          Sort-Object Name | ForEach-Object Name)
+        if ($files.Count -ne 3) { throw "Expected 3 packages, found: $($files -join ', ')" }
+        $sums = Join-Path $env:RUNNER_TEMP 'zelium-packages.sha256'
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') artifact hash @files --base . --manifest-file $sums
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        Get-Content $sums | Write-Host
+        $delimiter = "EOF_$([guid]::NewGuid().ToString('N'))"
+        "sums<<$delimiter" >> $env:GITHUB_OUTPUT
+        Get-Content $sums >> $env:GITHUB_OUTPUT
+        $delimiter >> $env:GITHUB_OUTPUT
 
     - name: Remove the signing certificate
       if: always() && inputs.windows-pfx-base64 != ''
@@ -122,21 +141,21 @@ runs:
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-windows-${{ inputs.arch }}
-        path: ${{ steps.package.outputs.artifacts }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\packages
         if-no-files-found: error
         retention-days: 7
         compression-level: 0
         overwrite: true
 
-    # The last step, as in the stage action: packaged is read from the two uploads, so that no
-    # step after them (and no pwsh the runner might not find) can fail a job that uploaded.
+    # The last step, as in the stage action: packages-sha256 is read from the two uploads, so that
+    # no step after them (and no pwsh the runner might not find) can fail a job that uploaded.
     - name: Upload the packages again
       id: upload-retry
       if: steps.upload.outcome == 'failure'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-windows-${{ inputs.arch }}
-        path: ${{ steps.package.outputs.artifacts }}
+        path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\packages
         if-no-files-found: error
         retention-days: 7
         compression-level: 0

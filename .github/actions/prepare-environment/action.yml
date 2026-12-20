@@ -1,7 +1,8 @@
 name: Prepare the Windows build
 description: >-
-  Check out zelium, set up Python and the Windows SDK, choose the drive the build runs on, and
-  copy everything to \zw there (ZELIUM_ROOT).
+  Set up Python, load zelium's CI package (the zelium commit this repository's submodule pins, as
+  ZELIUM_CI), check out the zelium to build, install the Windows SDK, choose the drive the build
+  runs on, and copy everything to \zw there (ZELIUM_ROOT).
 inputs:
   zelium-sha:
     description: zeliumhq/zelium commit to build (a public repository, read without a token)
@@ -13,6 +14,17 @@ runs:
       shell: pwsh
       run: '"ZELIUM_JOB_STARTED_AT=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
 
+    # 3.12, which the hashes of requirements.txt and the package action's are for.
+    - name: Set up Python 3.12
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: '3.12'
+
+    # The CI tooling comes from the commit this checkout pins, never from the zelium being built,
+    # which zelium-ref can make any commit.
+    - name: Load zelium's CI package
+      uses: ./.github/actions/zelium-ci
+
     - name: Check out zelium
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
@@ -21,52 +33,22 @@ runs:
         path: zelium
         persist-credentials: false
 
-    # 3.12, which the hashes of requirements.txt and the package action's are for.
-    - name: Set up Python 3.12
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-      with:
-        python-version: '3.12'
-
     # The SDK helium-windows builds with. Every stage installs it on a fresh runner, so a CDN
-    # hiccup here would end the whole chain: Microsoft's CDN has answered with a truncated file or
-    # an error page, which Start-Process then refuses as "not a valid application". Only a whole
-    # installer that Microsoft signed is run (1.4 MB, a WiX bundle, so it takes /log).
+    # hiccup here would end the whole chain: windows-sdk.ps1 makes one attempt at each part, and
+    # zelium_ci's retry runs it again.
     - name: Install Windows SDK 10.0.28000.0
       shell: pwsh
       run: |
         $header = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um\Windows.h"
         if (Test-Path $header) { exit 0 }
-        . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
-        $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
-        $log = "$env:RUNNER_TEMP\winsdksetup.log"
-        $ProgressPreference = 'SilentlyContinue'  # the progress bar slows Invoke-WebRequest down
-
-        Invoke-WithRetry 'Downloading the Windows SDK installer' {
-          Remove-Item $setup -Force -ErrorAction SilentlyContinue
-          Invoke-WebRequest 'https://go.microsoft.com/fwlink/?linkid=2370315' -OutFile $setup -TimeoutSec 300
-          $size = (Get-Item $setup).Length
-          if ($size -lt 100KB) { throw "got $size bytes, not an installer" }
-          $magic = -join [char[]](Get-Content $setup -AsByteStream -TotalCount 2)
-          if ($magic -cne 'MZ') { throw 'got something other than a Windows executable' }
-          $signature = Get-AuthenticodeSignature $setup
-          if ($signature.Status -ne 'Valid') {
-            throw "its signature is $($signature.Status): $($signature.StatusMessage)"
-          }
-          $signer = $signature.SignerCertificate.Subject
-          if ($signer -notmatch '(^|, )O=Microsoft Corporation(,|$)') { throw "signed by $signer" }
-          Write-Host "winsdksetup.exe: $size bytes, signed by $signer"
-        }
-
-        # The installer downloads the SDK from the same CDN. Another run after a failure picks
-        # up what the last one left.
-        Invoke-WithRetry 'Installing the Windows SDK' -Attempts 3 -DelaySeconds 30 {
-          $installer = Start-Process $setup -ArgumentList '/quiet', '/norestart', '/features', '+', '/log', $log -Wait -PassThru
-          $code = $installer.ExitCode
-          if ($code -in @(0, 3010) -and (Test-Path $header)) { return }
-          if (Test-Path $log) { Get-Content $log -Tail 25 | Write-Host }
-          if ($code -in @(0, 3010)) { throw "the installer exited with $code, but $header is missing" }
-          throw "the installer exited with $code"
-        }
+        $ci = Join-Path $env:ZELIUM_CI 'zelium_ci'
+        $script = Join-Path $env:GITHUB_ACTION_PATH 'windows-sdk.ps1'
+        python $ci retry --what 'Downloading the Windows SDK installer' '--' `
+          pwsh -NoProfile -NonInteractive -File $script download
+        if ($LASTEXITCODE) { throw "Could not download the Windows SDK installer: $LASTEXITCODE" }
+        python $ci retry --attempts 3 --delay 30 --what 'Installing the Windows SDK' '--' `
+          pwsh -NoProfile -NonInteractive -File $script install
+        if ($LASTEXITCODE) { throw "Could not install the Windows SDK: $LASTEXITCODE" }
 
     # The tree and its packed copy take about 100 GB. On windows-2025, C: has about 25 GB left
     # by now and D: (the workspace drive) about 220 GB, so the build runs on the fixed drive with
@@ -156,8 +138,7 @@ runs:
     - name: Install Python packages
       shell: pwsh
       run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
         $requirements = Join-Path $env:GITHUB_ACTION_PATH 'requirements.txt'
-        Invoke-WithRetry 'Installing Python packages' {
+        python (Join-Path $env:ZELIUM_CI 'zelium_ci') retry --what 'Installing Python packages' '--' `
           python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
-        }
+        if ($LASTEXITCODE) { throw "Could not install the Python packages: $LASTEXITCODE" }

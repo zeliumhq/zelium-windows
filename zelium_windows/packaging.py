@@ -34,7 +34,9 @@ import helium_version  # helium-chromium/utils
 from scripts import SOURCE_TREE, release  # helium-windows
 from scripts.installer import VMP_SIGNATURES, get_target_cpu, portable_files  # helium-windows
 
-from . import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR, retry
+from zelium_ci import retry
+
+from . import HELIUM_REPO, HELIUM_WINDOWS, ROOT_DIR
 
 PRODUCT = 'Zelium'
 PROJECT_URL = 'https://github.com/zeliumhq/zelium'

@@ -7,15 +7,13 @@
     python package.py [--arch x64|arm64] [--output-dir DIR]
 
 Signs when signing credentials are in the environment (see zelium_windows/packaging.py) and
-makes unsigned packages otherwise. In GitHub Actions the output directory is written to the
-step output `artifacts`.
+makes unsigned packages otherwise. The package action passes the output directory it uploads.
 """
 
 import argparse
-import os
 from pathlib import Path
 
-# Puts helium-windows and helium-chromium/utils on sys.path.
+# Puts helium-windows, helium-chromium/utils and zelium's CI package on sys.path.
 import zelium_windows  # pylint: disable=unused-import
 from zelium_windows.packaging import package
 
@@ -33,9 +31,6 @@ def main():
     output_dir = package(args.build_outputs, args.output_dir, args.arch)
     for file in sorted(output_dir.iterdir()):
         print(f'{file.name}  {file.stat().st_size / 2**20:.1f} MiB')
-    if os.environ.get('GITHUB_OUTPUT'):
-        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
-            out.write(f'artifacts={output_dir}\n')
 
 
 if __name__ == '__main__':
