@@ -504,7 +504,12 @@ jobs:
   check_packages:
     name: Verify release package provenance
     needs: [prepare, build, smoke]
-    if: inputs.release-check && !inputs.do-release && !inputs.repro && github.ref == 'refs/heads/main'
+    # Optional stages of the reusable workflow can be skipped. Require all
+    # three direct dependencies to have succeeded, including the smoke test.
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success'
+      && needs.smoke.result == 'success' && inputs.release-check && !inputs.do-release
+      && !inputs.repro && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -516,6 +521,24 @@ jobs:
           pattern: zelium-windows-*
           path: dist
           merge-multiple: true
+      - name: Require both installers and the portable archive for each architecture
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          case "$ARCH" in
+            both) arches=(x64 arm64) ;;
+            x64|arm64) arches=("$ARCH") ;;
+            *) exit 1 ;;
+          esac
+          shopt -s nullglob
+          packages=(dist/*.exe dist/*.zip)
+          test "${#packages[@]}" -eq "$((3 * ${#arches[@]}))"
+          for arch in "${arches[@]}"; do
+            for suffix in installer.exe mini-installer.exe windows.zip; do
+              files=(dist/*_"$arch"-"$suffix")
+              test "${#files[@]}" -eq 1 && test -s "${files[0]}" && test ! -L "${files[0]}" || exit 1
+            done
+          done
       - uses: actions/attest-build-provenance@v4
         id: provenance
         with:
@@ -583,7 +606,10 @@ jobs:
   publish:
     name: Publish
     needs: [prepare, build, smoke]
-    if: inputs.do-release && !inputs.release-check && !inputs.repro
+    if: >-
+      ${{ !cancelled() && !failure() && needs.prepare.result == 'success'
+      && needs.build.result == 'success' && needs.smoke.result == 'success'
+      && inputs.do-release && !inputs.release-check && !inputs.repro }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -45,6 +45,7 @@ Runs as a script too (python zelium_windows/thinlto.py ...), with no import of t
 publishing job checks out this file alone.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -140,9 +141,14 @@ def open_regular(path, flags=os.O_RDONLY, mode=0o644):
 def read_regular(path, limit):
     """The bytes of a regular file, at most limit of them"""
     with os.fdopen(open_regular(path), 'rb') as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise Refused(f'{path} is over {limit} bytes')
+        # Most Ninja files are tiny. Do not reserve the entire size limit
+        # on Windows for each of the thousands of reads.
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise Refused(f'{path} is over {limit} bytes')
+        data = stream.read(size + 1)
+    if len(data) != size:
+        raise Refused(f'{path} changed while reading')
     return data
 
 
@@ -165,6 +171,24 @@ def set_times(path, when):
         os.utime(path, (when, when), follow_symlinks=False)
     else:
         os.utime(path, (when, when))
+
+
+def link_edges(path):
+    data = read_regular(path, 256 << 20)
+    rules = []
+    for edge in LINK_EDGE.finditer(data):
+        values = {}
+        # Avoid splitting the rest of the file for every matching edge.
+        pos = data.find(b'\n', edge.end()) + 1
+        while pos and data.startswith(b'  ', pos):
+            end = data.find(b'\n', pos)
+            line = data[pos:end if end >= 0 else None].removesuffix(b'\r')
+            match = LINK_VARS.match(line)
+            if match:
+                values[match.group(1)] = match.group(2)
+            pos = end + 1
+        rules.append((edge.group(1).decode(), values))
+    return rules
 
 
 def salt(out_dir):
@@ -191,27 +215,24 @@ def salt(out_dir):
         digest.update(name + b'\0' + PYTHON.sub(b'python', rule.group(1)).replace(b'\r', b''))
 
     edges = {}
-    for root, dirs, files in os.walk(out_dir / 'obj', followlinks=False):
-        dirs.sort()
-        for name in sorted(files):
-            if not name.endswith('.ninja'):
-                continue
-            path = Path(root) / name
-            if not regular(path):
-                continue
-            data = read_regular(path, 256 << 20).replace(b'\r\n', b'\n')
-            for edge in LINK_EDGE.finditer(data):
-                target = edge.group(1).decode()
-                if target in edges:
-                    raise Refused(f'two link edges for {target}')
-                values = {}
-                for line in data[edge.end():].split(b'\n')[1:]:
-                    if not line.startswith(b'  '):
-                        break
-                    match = LINK_VARS.match(line)
-                    if match:
-                        values[match.group(1)] = match.group(2)
-                edges[target] = values
+    count = 0
+    started = time.monotonic()
+    # Read a directory at a time to bound outstanding work. Only the small
+    # sets of link variables leave the workers. Keep checking for duplicates.
+    def fail(error):
+        raise error
+
+    with ThreadPoolExecutor(max_workers=4) as readers:
+        for root, _, files in os.walk(out_dir / 'obj', onerror=fail, followlinks=False):
+            paths = [Path(root) / name for name in files if name.endswith('.ninja')]
+            count += len(paths)
+            for rules in readers.map(link_edges, paths):
+                for target, values in rules:
+                    if target in edges:
+                        raise Refused(f'two link edges for {target}')
+                    edges[target] = values
+    print(f'ThinLTO: scanned {count} Ninja files in {time.monotonic() - started:.2f}s',
+          file=sys.stderr, flush=True)
     if 'chrome.dll' not in edges:
         raise Refused('no link edge for chrome.dll in out\\Default\\obj')
     for target in sorted(edges):
@@ -474,7 +495,7 @@ def write_base(out_dir, base):
     path.write_text(base + '\n', encoding='ascii')
 
 
-def restore(archive, slot, out_dir):
+def restore(archive, slot, out_dir, expected_sha=None):
     """Unpacks the archive when its salt is the tree's. Writes zelium-thinlto-base either way:
     the tree links with this cache or none, whatever a later stage could fetch."""
     out_dir = Path(out_dir)
@@ -486,6 +507,8 @@ def restore(archive, slot, out_dir):
     if os.path.lexists(cache_dir) and not real_dir(cache_dir):
         raise Refused(f'{cache_dir} is not a directory')
     sha = sha256_file(archive)
+    if expected_sha is not None and sha != expected_sha:
+        raise Refused('the archive is not the one the stage action verified')
     current = salt(out_dir)
     if os.path.lexists(staging):
         shutil.rmtree(staging)
@@ -538,10 +561,7 @@ def before_build(out_dir, environ=None):
         if not os.path.lexists(out_dir / BASE_FILE):
             if archive and regular(archive):
                 try:
-                    if sha256_file(archive) != environ.get('ZELIUM_THINLTO_SHA256', '').lower():
-                        write_base(out_dir, 'cold')
-                        raise Refused('the archive is not the one the stage action verified')
-                    restore(archive, slot, out_dir)
+                    restore(archive, slot, out_dir, environ.get('ZELIUM_THINLTO_SHA256', '').lower())
                 finally:
                     os.remove(archive)
             else:

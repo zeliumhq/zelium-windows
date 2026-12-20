@@ -82,6 +82,8 @@ def siso_flags(cache_mode, jobs=None, environ=None):
         '-reapi_insecure',
         # Nothing runs remotely: a miss, or an output the proxy refused, runs locally.
         '-re_exec_enable=false',
+        # Cache the generator rules without changing the Windows compiler.
+        '-config=zelium-generators',
         # Outputs are downloaded when the step hits, where a missing blob still falls back to
         # running the step; lazier strategies fail a later step instead.
         '-output_local_strategy=full',

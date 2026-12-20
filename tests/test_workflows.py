@@ -648,9 +648,35 @@ class ReproTest(unittest.TestCase):
             self.assertIn('inputs.do-release && !inputs.release-check', self.main_jobs[name])
         check = self.main_jobs['check_packages']
         self.assertIn('needs: [prepare, build, smoke]', check)
+        self.assertIn('!cancelled()', check)
+        for job in ('prepare', 'build', 'smoke'):
+            self.assertIn(f"needs.{job}.result == 'success'", check)
+        self.assertIn('inputs.release-check && !inputs.do-release', check)
+        self.assertIn("!inputs.repro && github.ref == 'refs/heads/main'", check)
+        self.assertLess(check.index('installer.exe mini-installer.exe windows.zip'),
+                        check.index('actions/attest-build-provenance'))
         self.assertNotIn('contents: write', check)
         self.assertIn('gh attestation verify', check)
         self.assertIn('--deny-self-hosted-runners', check)
+
+    def test_provenance_requires_complete_package_sets(self):
+        script, = [s for _, s in run_blocks(self.main_jobs['check_packages'])
+                   if 'installer.exe mini-installer.exe windows.zip' in s]
+        with tempfile.TemporaryDirectory() as temp:
+            dist = Path(temp) / 'dist'
+            dist.mkdir()
+
+            def accepted(arch):
+                return subprocess.run(['bash', '-ec', script], cwd=temp,
+                                      env=dict(os.environ, ARCH=arch)).returncode == 0
+
+            for arch in ('x64', 'arm64'):
+                for suffix in ('installer.exe', 'mini-installer.exe', 'windows.zip'):
+                    (dist / f'zelium_1_{arch}-{suffix}').write_bytes(b'package')
+                self.assertEqual(accepted('both'), arch == 'arm64')
+                self.assertEqual(accepted('x64'), arch == 'x64')
+            (dist / 'zelium_1_x64-windows.zip').write_bytes(b'')
+            self.assertFalse(accepted('both'))
 
     def test_signing_credentials_are_for_release_packages_only(self):
         for line in BUILD_STEPS_YML.read_text().splitlines():
@@ -659,7 +685,10 @@ class ReproTest(unittest.TestCase):
 
     def test_never_released(self):
         publish = self.main_jobs['publish']
-        self.assertIn('if: inputs.do-release && !inputs.release-check && !inputs.repro\n', publish)
+        self.assertIn('inputs.do-release && !inputs.release-check && !inputs.repro', publish)
+        self.assertIn('!cancelled() && !failure()', publish)
+        for job in ('prepare', 'build', 'smoke'):
+            self.assertIn(f"needs.{job}.result == 'success'", publish)
         check = [block for _, block in run_blocks(self.main_jobs['prepare'])
                  if 'A repro build is official x64' in block]
         self.assertEqual(len(check), 1)

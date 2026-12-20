@@ -38,6 +38,8 @@ OutFile "${OUTPUT_FILE}"
 Unicode true
 ManifestDPIAware true
 SetCompress off
+; Also omit the input timestamps of the wizard bitmaps embedded by MUI.
+SetDateSave off
 RequestExecutionLevel user
 ShowInstDetails show
 
@@ -246,8 +248,6 @@ Section "Install" SecInstall
   ; Extract setup files to temp directory
   SetOutPath "$TEMP\zelium_install"
   DetailPrint "Extracting installation files..."
-  ; Without the files' build times, which would make every build's installer differ.
-  SetDateSave off
   File "${SETUP_EXE}"
   ; setup.exe takes any archive name; release.py's package check looks for helium.7z.
   File /oname=helium.7z "${ARCHIVE_7Z}"

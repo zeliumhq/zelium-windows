@@ -143,6 +143,20 @@ class ThinltoTest(unittest.TestCase):
         with self.assertRaises(thinlto.Refused):
             thinlto.salt(out)
 
+    def test_parallel_scan_preserves_link_rules(self):
+        out = make_tree(self.tmp / 'scan')
+        expected = thinlto.salt(out)
+        obj = out / 'obj'
+        for i in range(72):
+            (obj / f'other{i}.ninja').write_bytes(b'build other: cxx input.cc\n')
+        dll = obj / 'chrome/chrome_dll.ninja'
+        data = dll.read_text().replace('\n', '\r\n').encode()
+        dll.write_bytes(data)
+        self.assertEqual(expected, thinlto.salt(out))
+        (obj / 'duplicate.ninja').write_bytes(data)
+        with self.assertRaisesRegex(thinlto.Refused, 'two link edges'):
+            thinlto.salt(out)
+
     def test_stages_pack_restore(self):
         out = make_tree(self.tmp / 'build')
         restored = [entry(n) for n in range(6)]

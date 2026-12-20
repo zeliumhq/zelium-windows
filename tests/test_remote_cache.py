@@ -64,6 +64,7 @@ class SisoFlagsTest(unittest.TestCase):
     def test_read(self):
         flags = remote_cache.siso_flags('read', '4', PROXY)
         self.assertIn('-re_exec_enable=false', flags)
+        self.assertIn('-config=zelium-generators', flags)
         self.assertIn('-reapi_insecure', flags)
         self.assertIn('-reapi_address=127.0.0.1:9092', flags)
         self.assertIn('-reapi_instance=main', flags)
@@ -76,6 +77,7 @@ class SisoFlagsTest(unittest.TestCase):
         flags = remote_cache.siso_flags('write', None, PROXY)
         self.assertIn('-re_cache_enable_write', flags)
         self.assertIn('-re_exec_enable=false', flags)
+        self.assertIn('-config=zelium-generators', flags)
         self.assertFalse([flag for flag in flags if flag.startswith('-local_jobs')])
 
     def test_instance(self):

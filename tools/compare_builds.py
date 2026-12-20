@@ -43,7 +43,9 @@ def inspect(directory, seven_zip):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         extract(portable, root / 'zip')
-        extract(installer, root / 'nsis')
+        # 7-Zip cannot extract every compressed wizard bitmap in a mixed-mode NSIS
+        # archive. The full installer digest above still covers all its resources.
+        extract(installer, root / 'nsis', '-ir!helium.7z', '-ir!setup.exe')
         extract(mini, root / 'mini', '-tPE')
         payload, = (root / 'nsis').rglob('helium.7z')
         setup, = (root / 'nsis').rglob('setup.exe')
