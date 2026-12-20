@@ -76,13 +76,13 @@ jobs:
           echo "Testing the $ARCH packages of run ${RUN_ID:-$GITHUB_RUN_ID}, built at $sha" \
             "(https://github.com/$GITHUB_REPOSITORY/actions/runs/${RUN_ID:-$GITHUB_RUN_ID})"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       # The Helium and Chromium the build pinned, which the browser has to name.
       - name: Check out the build's Helium
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ steps.build.outputs.sha }}
           submodules: recursive
@@ -99,7 +99,7 @@ jobs:
           echo "chromium=$chromium" >> "$GITHUB_OUTPUT"
           echo "Helium $helium, Chromium $chromium"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-windows-${{ inputs.arch }}
           path: ${{ runner.temp }}/packages

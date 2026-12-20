@@ -47,7 +47,7 @@ runs:
   steps:
     - name: Set up the Azure signing runtime
       if: inputs.azure-client-id != ''
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
       with:
         dotnet-version: '8.0.x'
 
@@ -76,16 +76,18 @@ runs:
         [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
         "WINDOWS_PFX_PATH=$pfx" >> $env:GITHUB_ENV
 
+    # In the job that signs: every package pinned, with the hashes of its files (requirements.in
+    # says how to write them again), and wheels only, so that installing runs none of their code.
     - name: Install Python packages
       shell: pwsh
       env:
         EVS_PASSWD: ${{ inputs.evs-passwd }}
       run: |
         . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
-        $packages = @('pywin32==311')
-        if ($env:EVS_PASSWD) { $packages += 'castlabs-evs==1.3.4' }
+        $name = if ($env:EVS_PASSWD) { 'requirements-evs.txt' } else { 'requirements.txt' }
+        $requirements = Join-Path $env:GITHUB_ACTION_PATH $name
         Invoke-WithRetry 'Installing Python packages' {
-          python -m pip install --disable-pip-version-check @packages
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
         }
 
     - name: Package
@@ -117,7 +119,7 @@ runs:
     - name: Upload the packages
       id: upload
       continue-on-error: true
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-windows-${{ inputs.arch }}
         path: ${{ steps.package.outputs.artifacts }}
@@ -131,7 +133,7 @@ runs:
     - name: Upload the packages again
       id: upload-retry
       if: steps.upload.outcome == 'failure'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-windows-${{ inputs.arch }}
         path: ${{ steps.package.outputs.artifacts }}

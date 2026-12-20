@@ -69,20 +69,52 @@ def jobs(text):
     return {name: '\n'.join(lines) for name, lines in found.items()}
 
 
-class HostedRunnersTest(unittest.TestCase):
+def step_script(text, name):
+    """The `run:` script of the step called name"""
+    step = text.split(f'- name: {name}\n', 1)[1]
+    step = re.split(r'\n {6}- (?:name|uses): ', step, maxsplit=1)[0]
+    return run_blocks(step)[0][1]
 
-    def test_main_yml_allows_write_on_the_same_runners(self):
-        text = MAIN_YML.read_text()
-        match = re.search(r'^ *([^\n]*)\) hosted=true ;;$', text, re.MULTILINE)
+
+class RunnerTest(unittest.TestCase):
+    """The Windows jobs run on the one GitHub-hosted runner label main.yml was given"""
+
+    def setUp(self):
+        self.main = MAIN_YML.read_text()
+
+    def test_only_github_images_write(self):
+        match = re.search(r'^ *([^\n]*)\) hosted=true ;;$', self.main, re.MULTILINE)
         self.assertIsNotNone(match, 'main.yml has no "...) hosted=true ;;" case')
         labels = tuple(label.strip() for label in match[1].split('|'))
-        self.assertEqual(labels, gen_build_steps.HOSTED_RUNNERS)
+        self.assertEqual(labels, ('windows-2025', 'windows-2022', 'windows-latest', 'windows-11-arm'))
 
-    def test_only_github_images(self):
-        for label in gen_build_steps.HOSTED_RUNNERS:
-            with self.subTest(label=label):
-                self.assertRegex(label, r'^windows-[a-z0-9-]+$')
-                self.assertNotIn('self-hosted', label)
+    def test_one_label(self):
+        build_steps = BUILD_STEPS_YML.read_text()
+        self.assertNotIn('fromJSON(inputs.runs-on)', build_steps)
+        for text in (self.main, build_steps):
+            self.assertNotIn('job-minutes', text.split('\njobs:\n', 1)[0])
+        runs_on = set(re.findall(r'^    runs-on: (.*)$', build_steps, re.MULTILINE))
+        self.assertEqual(runs_on, {'${{ inputs.runs-on }}', 'ubuntu-latest'})
+        self.assertEqual(set(re.findall(r'^    timeout-minutes: (.*)$', build_steps, re.MULTILINE)),
+                         {str(gen_build_steps.JOB_MINUTES), '30', '60'})
+        self.assertIn('      runs-on: ${{ inputs.runner }}\n', self.main)
+
+    def test_runner_must_be_one_label(self):
+        bash = shutil.which('bash')
+        if not bash:
+            self.skipTest('no bash')
+        script = step_script(self.main, 'Check the inputs')
+        env = {'PATH': os.environ['PATH'], 'PROFILE': 'official', 'DO_RELEASE': 'false',
+               'CONFLICT': 'false', 'REPRO': 'false', 'ARCH': 'x64'}
+        for runner, accepted in (('windows-2025', True), ('windows-11-arm', True),
+                                 ('zelium-windows-16-core', True), ('', False),
+                                 ('["self-hosted","windows","x64"]', False),
+                                 ('windows-2025 self-hosted', False)):
+            with self.subTest(runner=runner):
+                result = subprocess.run([bash, '-eo', 'pipefail', '-c', script],
+                                        env={**env, 'RUNNER': runner}, capture_output=True,
+                                        text=True, check=False)
+                self.assertEqual(result.returncode == 0, accepted, result.stdout)
 
 
 class CacheJobTest(unittest.TestCase):
@@ -102,18 +134,15 @@ class CacheJobTest(unittest.TestCase):
         self.assertTrue(stages)
         self.assertEqual(len(self.cache_jobs), len(stages))
 
-    def test_signs_only_main_writes_from_github_runners(self):
-        hosted = json.dumps(list(gen_build_steps.HOSTED_RUNNERS), separators=(',', ':'))
+    def test_signs_only_main_writes(self):
+        """main.yml's cache job grants write mode only on GitHub's standard Windows images"""
         for name, job in self.cache_jobs.items():
             with self.subTest(job=name):
                 condition = job.split('    if: >-\n', 1)[1].split('\n    runs-on:', 1)[0]
                 condition = ' '.join(condition.split())
-                self.assertIn("inputs.cache == 'write'", condition)
-                self.assertIn("github.ref == 'refs/heads/main'", condition)
-                # fromJSON(inputs.runs-on) is what the stage ran on: one label, or an array of a
-                # self-hosted runner's, which contains() never finds in the list.
-                self.assertIn(f"contains(fromJSON('{hosted}'), fromJSON(inputs.runs-on))",
-                              condition)
+                number = name.split('-', 1)[1]
+                self.assertEqual(condition, "inputs.cache == 'write' && github.ref == "
+                                 f"'refs/heads/main' && needs.stage-{number}.outputs.manifest == 'true'")
                 self.assertIn('runs-on: ubuntu-latest', job)
 
     def test_inspects_before_signing(self):
@@ -155,10 +184,10 @@ class CacheJobTest(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines(), [f'::add-mask::{m}' for m in masks])
 
 
-def steps(text):
-    """The steps of an action or job by name, each as its text"""
+def steps(text, indent=4):
+    """The steps of an action (or, indented by 6, of a job) by name, each as its text"""
     found = {}
-    for block in re.split(r'\n(?=    - name: )', text)[1:]:
+    for block in re.split(rf'\n(?= {{{indent}}}- name: )', text)[1:]:
         found[block.split('\n', 1)[0].split('- name: ', 1)[1].strip()] = block
     return found
 
@@ -332,6 +361,7 @@ case "$FAKE_THINLTO" in
   signed | bad) printf '%s' "$FAKE_THINLTO" > "$5" ;;
   reset) printf zelium-thinlto-reset-1 > "$5" ;;
   missing) echo "missing slot=$3" ;;
+  tampered) echo "reapi-trust-proxy: SECURITY: rejected corrupt blob from upstream (mismatch #1)" >&2; exit 1 ;;
   *) exit 1 ;;
 esac
 ''')
@@ -345,7 +375,7 @@ if [ "$(cat "$3")" = bad ]; then echo "no attestations found"; exit 1; fi
             out = fake / 'out' / 'restore.tar.zst'
             for case, status in (('signed', 'verified'), ('bad', 'unverified'),
                                  ('reset', 'reset'), ('missing', 'missing'),
-                                 ('fail', 'unreachable')):
+                                 ('fail', 'unreachable'), ('tampered', 'corrupt')):
                 with self.subTest(case=case):
                     result = self.pwsh(
                         f"$CacheProxy = '{fake / 'proxy'}'\n"
@@ -361,20 +391,128 @@ if [ "$(cat "$3")" = bad ]; then echo "no attestations found"; exit 1; fi
                         self.assertEqual(out.read_text(), 'signed')
                         out.unlink()
 
+    # Stop-ReapiProxy after a proxy that is gone: its logs are all there is. Each LOG_<n> is what
+    # serve-<n>.log holds, PULL what pull.log does; SERVED names the log of the proxy that served.
+    STOP = """
+        $ErrorActionPreference = 'Stop'
+        $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP 'output'
+        $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP 'summary'
+        New-Item -ItemType Directory $CacheDir | Out-Null
+        foreach ($n in 1, 2) {
+            $value = [Environment]::GetEnvironmentVariable("LOG_$n")
+            if ($value) { Set-Content -LiteralPath (Join-Path $CacheDir "serve-$n.log") -Value $value }
+        }
+        if ($env:PULL) { Set-Content -LiteralPath $CachePullLog -Value $env:PULL }
+        if ($env:SERVED) {
+            @{ pid = [int]::MaxValue; started = 0; saved = 0; log = (Join-Path $CacheDir $env:SERVED) } |
+                ConvertTo-Json | Set-Content -LiteralPath $CacheProcessFile
+        }
+        Stop-ReapiProxy 'read' 'loaded'
+    """
+    CLEAN = 'final stats: {"cas_mismatch_count":0,"ac_writes":0}'
+    SECURITY = ('reapi-trust-proxy: 2026/12/20 10:00:00.000000 SECURITY: rejected corrupt blob '
+                'from upstream (mismatch #1) instance="main": upstream sent corrupt data')
+
     def test_stop_requires_a_clean_cas_report(self):
         for count in ('0', '1', '-1', 'null', '"0"', None):
             with self.subTest(count=count):
-                result = self.pwsh("""
-                    $ErrorActionPreference = 'Stop'
-                    $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP 'output'
-                    $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP 'summary'
-                    New-Item -ItemType Directory $CacheDir | Out-Null
-                    if ($env:REPORT) {
-                        Set-Content -LiteralPath $CacheLog -Value "final stats: $env:REPORT"
-                    }
-                    Stop-ReapiProxy 'read' 'loaded'
-                """, {'REPORT': '{"cas_mismatch_count":' + count + '}' if count else ''})
+                result = self.pwsh(self.STOP, {
+                    'LOG_1': 'final stats: {"cas_mismatch_count":' + count + '}' if count else '',
+                    'SERVED': 'serve-1.log',
+                })
                 self.assertEqual(result.returncode == 0, count == '0', result.stdout + result.stderr)
+
+    def test_stop_reads_the_stats_of_the_proxy_that_served(self):
+        """An earlier start's clean report never stands in for the last one's"""
+        for logs, served, accepted in (
+            ({'LOG_1': self.CLEAN}, 'serve-2.log', False),
+            ({'LOG_1': self.CLEAN, 'LOG_2': 'serve: listening'}, 'serve-2.log', False),
+            ({'LOG_1': 'exited', 'LOG_2': self.CLEAN}, 'serve-2.log', True),
+            ({'LOG_1': self.CLEAN}, '', False),
+        ):
+            with self.subTest(logs=logs, served=served):
+                result = self.pwsh(self.STOP, {**logs, 'SERVED': served})
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
+    def test_stop_fails_for_any_security_line(self):
+        """In the log of any start of the proxy, or of the pulls at the start"""
+        for logs in ({'LOG_1': self.SECURITY, 'LOG_2': self.CLEAN},
+                     {'LOG_2': self.CLEAN, 'PULL': self.SECURITY}):
+            with self.subTest(logs=logs):
+                result = self.pwsh(self.STOP, {**logs, 'SERVED': 'serve-2.log'})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('::error::' + self.SECURITY, result.stdout)
+                self.assertIn('SECURITY: CAS SHA-256 mismatch detected', result.stdout)
+
+    def fake_pulls(self, fake, script):
+        """A reapi-trust-proxy whose pulls run script (bash), and a gh that verifies nothing"""
+        proxy = fake / 'reapi-trust-proxy.exe'
+        proxy.write_text('#!/bin/bash\necho "$*" >> "$FAKE_CALLS"\n' + script)
+        (fake / 'gh').write_text('#!/bin/bash\necho "no attestations found"; exit 1\n')
+        for path in (proxy, fake / 'gh'):
+            path.chmod(0o755)
+        return proxy
+
+    def start(self, fake, proxy, script='Start-ReapiProxy read win-x64-official'):
+        calls = fake / 'calls'
+        result = self.pwsh(
+            f"$CacheProxy = '{proxy}'\nfunction Start-Sleep {{}}\n"
+            "$env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP 'output'\n"
+            "$env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP 'summary'\n"
+            f"try {{\n{script}\n}} finally {{\n'PULL.LOG'\n"
+            "if (Test-Path $CachePullLog) { Get-Content -LiteralPath $CachePullLog }\n}",
+            {'PATH': f'{fake}:{os.environ["PATH"]}', 'FAKE_CALLS': str(calls),
+             'GITHUB_REPOSITORY': 'zeliumhq/zelium-windows',
+             'CACHE_PROXY_SHA256': hashlib.sha256(proxy.read_bytes()).hexdigest(),
+             'ZELIUM_CACHE_ENDPOINT': 'grpcs://cache.example:443',
+             'ZELIUM_CACHE_CA_CERT': 'ca', 'ZELIUM_CACHE_CLIENT_CERT': 'cert',
+             'ZELIUM_CACHE_CLIENT_KEY': 'key'})
+        return result, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_a_tampered_manifest_fails_the_start(self):
+        """pull-manifest's SECURITY: line is not an unreachable server"""
+        with tempfile.TemporaryDirectory() as fake:
+            fake = Path(fake)
+            proxy = self.fake_pulls(fake, f"echo '{self.SECURITY}' >&2\n"
+                                    'echo "reapi-trust-proxy: pull-manifest: rpc error: code = DataLoss" >&2\n'
+                                    'exit 1\n')
+            result, calls = self.start(fake, proxy)
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn('SECURITY: CAS SHA-256 mismatch detected', output)
+            self.assertIn('::error::' + self.SECURITY, result.stdout)
+            self.assertNotIn("building without the cache's earlier results", output)
+            # Every attempt is in pull.log, and the proxy never served.
+            self.assertEqual(len(calls), 3, calls)
+            self.assertTrue(all(call.startswith('pull-manifest -slot win-x64-official ') for call in calls))
+            self.assertEqual(result.stdout.split('PULL.LOG', 1)[1].count(self.SECURITY), 3)
+
+    def test_a_tampered_attempt_fails_the_start_after_a_good_one(self):
+        with tempfile.TemporaryDirectory() as fake:
+            fake = Path(fake)
+            proxy = self.fake_pulls(fake, 'if [ "$(wc -l < "$FAKE_CALLS")" -eq 1 ]; then\n'
+                                    f"  echo '{self.SECURITY}' >&2; exit 1\nfi\n"
+                                    'echo "missing slot=$3"\n')
+            result, calls = self.start(fake, proxy)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn('SECURITY: CAS SHA-256 mismatch detected', result.stdout + result.stderr)
+
+    def test_pull_log(self):
+        """Invoke-CachePull leaves the command's exit code and appends what it said to pull.log"""
+        with tempfile.TemporaryDirectory() as fake:
+            fake = Path(fake)
+            proxy = self.fake_pulls(fake, 'echo "out $2"\necho "err $2" >&2\nexit "$2"\n')
+            result, _ = self.start(fake, proxy, "Invoke-CachePull @('pull-file', '0'); 'CODE ' + $LASTEXITCODE\n"
+                                   "Invoke-CachePull @('pull-file', '3'); 'CODE ' + $LASTEXITCODE\n"
+                                   "'LINES ' + @(Get-PullSecurityLines).Count")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertIn('CODE 0', lines)
+            self.assertIn('CODE 3', lines)
+            self.assertIn('LINES 0', lines)
+            log = lines[lines.index('PULL.LOG') + 1:]
+            self.assertEqual(sorted(log), ['err 0', 'err 3', 'out 0', 'out 3'])
 
     def test_check_fails_at_once_without_a_proxy(self):
         result = self.pwsh('Assert-ProxyServing')
@@ -521,6 +659,307 @@ class RunScriptTest(unittest.TestCase):
         self.assertEqual(run_blocks(text), [(2, 'echo one'), (4, '      echo two\n\n      x')])
 
 
+
+class SecretsTest(unittest.TestCase):
+    """No job that runs code of an unchecked zelium commit gets a secret it could take"""
+
+    def setUp(self):
+        self.main = MAIN_YML.read_text()
+        self.main_jobs = jobs(self.main.split('\njobs:\n', 1)[1])
+        self.build_steps = BUILD_STEPS_YML.read_text()
+
+    def test_no_job_inherits_every_secret(self):
+        for path in sorted(GITHUB_DIR.rglob('*.yml')):
+            with self.subTest(file=str(path.relative_to(ROOT_DIR))):
+                self.assertNotIn('secrets: inherit', path.read_text())
+
+    def test_zelium_token_only_where_it_writes(self):
+        """zeliumhq/zelium is public: only publishing to its dev pre-release takes a token"""
+        for path in sorted(GITHUB_DIR.rglob('*.yml')):
+            text = path.read_text()
+            if path != MAIN_YML:
+                with self.subTest(file=str(path.relative_to(ROOT_DIR))):
+                    self.assertNotIn('ZELIUM_REPO_TOKEN', text)
+        for name, job in self.main_jobs.items():
+            if name != 'publish':
+                with self.subTest(job=name):
+                    self.assertNotIn('ZELIUM_REPO_TOKEN', job)
+        uses = [line for line in self.main_jobs['publish'].splitlines() if 'secrets.ZELIUM_REPO_TOKEN' in line]
+        self.assertEqual(len(uses), 2)
+        for line in uses:
+            self.assertIn("${{ inputs.release-to == 'zelium-dev' && secrets.ZELIUM_REPO_TOKEN || '' }}", line)
+
+    def test_jobs_with_zelium_code_have_no_secret(self):
+        check = self.main_jobs['check']
+        for script in ('zelium/scripts/check_patches.py', 'python3 tools/patch_check.py'):
+            with self.subTest(script=script):
+                self.assertEqual([name for name, job in self.main_jobs.items() if script in job], ['check'])
+        for name in ('prepare', 'check'):
+            with self.subTest(job=name):
+                self.assertNotIn('secrets.', self.main_jobs[name])
+                self.assertIn('permissions:\n      contents: read\n', self.main_jobs[name])
+        # Nothing a later job takes: it could write anything there.
+        self.assertNotIn('outputs:', check)
+        self.assertIn('ref: ${{ needs.prepare.outputs.zelium-sha }}', check)
+        for name in ('build', 'repro-shards'):
+            with self.subTest(job=name):
+                self.assertIn('check', re.search(r'needs: \[(.*)\]', self.main_jobs[name])[1].split(', '))
+        self.assertIn("needs.check.result == 'success'", self.main_jobs['build'])
+
+    def test_cache_credentials_only_with_the_cache(self):
+        for name in ('build', 'repro-shards'):
+            lines = [line for line in self.main_jobs[name].splitlines() if 'secrets.ZELIUM_CACHE_' in line]
+            with self.subTest(job=name):
+                self.assertEqual(len(lines), 4)
+                for line in lines:
+                    self.assertRegex(line, r"^      (ZELIUM_CACHE_[A-Z_]+): \$\{\{ needs\.cache\.outputs\.mode "
+                                           r"!= 'off' && secrets\.\1 \|\| '' \}\}$")
+        windows = {name: job for name, job in jobs(self.build_steps.split('\njobs:\n', 1)[1]).items()
+                   if 'uses: ./.github/actions/stage' in job}
+        self.assertIn('package', windows)
+        for name, job in windows.items():
+            lines = [line for line in job.splitlines() if 'secrets.ZELIUM_CACHE_' in line]
+            with self.subTest(job=name):
+                self.assertEqual(len(lines), 4)
+                for line in lines:
+                    self.assertIn("${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_", line)
+
+    def test_signing_credentials_only_for_a_release(self):
+        lines = [line for line in self.main_jobs['build'].splitlines()
+                 if re.search(r'secrets\.(AZURE_|WINDOWS_PFX_|EVS_)', line)]
+        self.assertEqual(len(lines), 9)
+        for line in lines:
+            self.assertRegex(line, r"^      ([A-Z0-9_]+): \$\{\{ inputs\.do-release && !inputs\.release-check && "
+                                   r"!inputs\.repro && github\.ref == 'refs/heads/main' && secrets\.\1 \|\| '' \}\}$")
+        declared = re.findall(r'^      ([A-Z0-9_]+):\n        required: false$',
+                              self.build_steps.split('\njobs:\n', 1)[0], re.MULTILINE)
+        passed = re.findall(r'^      ([A-Z0-9_]+): \$\{\{', self.main_jobs['build'].split('    with:\n', 1)[0],
+                            re.MULTILINE)
+        self.assertEqual(sorted(declared), sorted(passed))
+
+
+class CacheModeTest(unittest.TestCase):
+    """main.yml's cache job, the only place that grants write mode (cache-N signs only then)"""
+
+    def mode(self, runner='windows-2025', ref='refs/heads/main', status='behind', **env):
+        bash = shutil.which('bash')
+        if not bash:
+            self.skipTest('no bash')
+        script = step_script(MAIN_YML.read_text(), 'Choose how the build uses the cache')
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            (temp / 'gh').write_text('#!/bin/bash\necho "$FAKE_STATUS"\n')
+            (temp / 'gh').chmod(0o755)
+            output = temp / 'output'
+            result = subprocess.run([bash, '-eo', 'pipefail', '-c', script], env={
+                'PATH': f'{temp}:{os.environ["PATH"]}', 'FAKE_STATUS': status, 'USE_CACHE': 'true',
+                'RELEASE': 'false', 'HAS_CACHE': 'true', 'REF': ref, 'RUNNER': runner, 'SHA': '0' * 40,
+                'REPRO': 'false', 'GITHUB_OUTPUT': str(output),
+                'GITHUB_STEP_SUMMARY': str(temp / 'summary'), **env
+            }, capture_output=True, text=True, check=False)
+            if result.returncode:
+                return None
+            return output.read_text().strip().removeprefix('mode=')
+
+    def test_write_only_from_main_on_github_images(self):
+        for runner in ('windows-2025', 'windows-2022', 'windows-latest', 'windows-11-arm'):
+            with self.subTest(runner=runner):
+                self.assertEqual(self.mode(runner), 'write')
+        self.assertEqual(self.mode(status='identical'), 'write')
+        self.assertEqual(self.mode('zelium-windows-16-core'), 'read')
+        self.assertEqual(self.mode(ref='refs/heads/topic'), 'read')
+
+    def test_off_for_any_other_commit(self):
+        for status in ('diverged', 'ahead', ''):
+            with self.subTest(status=status):
+                self.assertEqual(self.mode(status=status), 'off')
+        self.assertEqual(self.mode(USE_CACHE='false'), 'off')
+        self.assertEqual(self.mode(HAS_CACHE='false'), 'off')
+
+    def test_release_only_from_main_on_github_images(self):
+        self.assertEqual(self.mode(RELEASE='true'), 'write')
+        self.assertIsNone(self.mode('zelium-windows-16-core', RELEASE='true'))
+        self.assertIsNone(self.mode(ref='refs/heads/topic', RELEASE='true'))
+        self.assertIsNone(self.mode(status='diverged', RELEASE='true'))
+
+
+PIN = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40} # v\d+(\.\d+)*$')
+
+
+class PinnedActionsTest(unittest.TestCase):
+
+    def test_every_action_is_pinned_to_a_commit(self):
+        found = 0
+        for path in sorted(GITHUB_DIR.rglob('*.yml')):
+            for line in path.read_text().splitlines():
+                match = re.match(r'^ *(?:- )?uses: (.*)$', line)
+                if not match or match[1].startswith('./'):
+                    continue
+                found += 1
+                with self.subTest(file=str(path.relative_to(ROOT_DIR)), uses=match[1]):
+                    self.assertRegex(match[1], PIN)
+        self.assertGreater(found, 50)
+
+    def test_build_steps_takes_main_yml_pins(self):
+        pins = gen_build_steps.action_pins()
+        for action in ('actions/checkout', 'actions/download-artifact', 'actions/attest-build-provenance'):
+            with self.subTest(action=action):
+                self.assertIn(f'uses: {action}@{pins[action]}\n', BUILD_STEPS_YML.read_text())
+        other = {action: 'f' * 40 + ' # v99.0.0' for action in pins}
+        text = gen_build_steps.generate(1, other)
+        self.assertIn('uses: actions/checkout@' + 'f' * 40 + ' # v99.0.0\n', text)
+        self.assertNotIn('@PIN', text)
+        with self.assertRaises(ValueError):
+            gen_build_steps.generate(1, {})
+        with self.assertRaises(ValueError):
+            gen_build_steps.action_pins('uses: actions/checkout@' + 'a' * 40 + ' # v1.0.0\n'
+                                        'uses: actions/checkout@' + 'b' * 40 + ' # v1.0.1\n')
+
+    def test_dependabot_updates_them(self):
+        text = (GITHUB_DIR / 'dependabot.yml').read_text()
+        self.assertIn('package-ecosystem: github-actions', text)
+        self.assertIn('      - /\n      - /.github/actions/*\n', text)
+        self.assertIn('interval: weekly', text)
+
+
+REQUIREMENT = re.compile(r'^([a-z0-9][a-z0-9._-]*)==([^ ]+) \\$')
+HASH = re.compile(r'^    --hash=sha256:[0-9a-f]{64}( \\)?$')
+
+
+def requirements(path):
+    """name -> (version, number of hashes) of a requirements file uv pip compile wrote"""
+    found = {}
+    name = None
+    for line in path.read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        match = REQUIREMENT.match(line)
+        if match:
+            name = match[1]
+            found[name] = (match[2], 0)
+            continue
+        if not HASH.match(line) or name is None:
+            raise AssertionError(f'{path.name}: not a pinned requirement or its hash: {line!r}')
+        found[name] = (found[name][0], found[name][1] + 1)
+    return found
+
+
+class PythonPackagesTest(unittest.TestCase):
+    """CI installs only pinned wheels whose files' hashes it knows (the package job signs)"""
+
+    ACTIONS = GITHUB_DIR / 'actions'
+    FILES = {
+        ACTIONS / 'prepare-environment' / 'requirements.txt': ('requests', 'pillow'),
+        ACTIONS / 'package' / 'requirements.txt': ('pywin32',),
+        ACTIONS / 'package' / 'requirements-evs.txt': ('pywin32', 'castlabs-evs'),
+    }
+
+    def test_pinned_with_hashes(self):
+        for path, top in self.FILES.items():
+            with self.subTest(file=path.name):
+                found = requirements(path)
+                for name in top:
+                    self.assertIn(name, found)
+                for name, (_, hashes) in found.items():
+                    self.assertGreater(hashes, 0, name)
+                source = path.with_suffix('.in').read_text().lower()
+                for name in top:
+                    self.assertIn(name, source)
+
+    def test_the_same_versions_everywhere(self):
+        """A package both install is not swapped for another version in the job that signs"""
+        versions = {}
+        for path in self.FILES:
+            for name, (version, _) in requirements(path).items():
+                with self.subTest(file=path.name, package=name):
+                    self.assertEqual(versions.setdefault(name, version), version)
+
+    def test_installed_from_them(self):
+        install = '--require-hashes --only-binary :all: -r $requirements'
+        package = steps((self.ACTIONS / 'package' / 'action.yml').read_text())['Install Python packages']
+        self.assertIn(install, package)
+        self.assertIn("'requirements-evs.txt' } else { 'requirements.txt' }", package)
+        prepare = (self.ACTIONS / 'prepare-environment' / 'action.yml').read_text()
+        self.assertIn(install, steps(prepare)['Install Python packages'])
+        self.assertIn("python-version: '3.12'", steps(prepare)['Set up Python 3.12'])
+        for path in sorted(GITHUB_DIR.rglob('*.yml')):
+            for line in path.read_text().splitlines():
+                if 'pip install' in line:
+                    with self.subTest(file=str(path.relative_to(ROOT_DIR)), line=line.strip()):
+                        self.assertIn(install, line)
+
+
+class StaleReleaseFilesTest(unittest.TestCase):
+    """What an earlier upload to the same release left and this one did not replace goes"""
+
+    def setUp(self):
+        self.publish = jobs(MAIN_YML.read_text().split('\njobs:\n', 1)[1])['publish']
+        self.script = step_script(self.publish, 'Remove files of earlier uploads')
+
+    def prune(self, release_to, assets, uploaded):
+        bash = shutil.which('bash')
+        if not bash:
+            self.skipTest('no bash')
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            (temp / 'gh').write_text('#!/bin/bash\necho "$GH_TOKEN $*" >> "$FAKE_CALLS"\n'
+                                     'case "$1 $2" in\n'
+                                     '  "release view") printf \'%s\\n\' $FAKE_ASSETS ;;\n'
+                                     '  "release delete-asset") ;;\n'
+                                     '  *) exit 2 ;;\n'
+                                     'esac\n')
+            (temp / 'gh').chmod(0o755)
+            (temp / 'uploaded.txt').write_text(''.join(f'{name}\n' for name in uploaded))
+            calls = temp / 'calls'
+            result = subprocess.run([bash, '-eo', 'pipefail', '-c', self.script], cwd=temp, env={
+                'PATH': f'{temp}:{os.environ["PATH"]}', 'FAKE_CALLS': str(calls),
+                'FAKE_ASSETS': ' '.join(assets), 'RELEASE_TO': release_to, 'OWN_TOKEN': 'own',
+                'DEV_TOKEN': 'dev', 'TAG': '0.23.3.1-01234567',
+                'GITHUB_REPOSITORY': 'zeliumhq/zelium-windows'
+            }, capture_output=True, text=True, check=False)
+            return result.returncode, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_this_repository(self):
+        tag = '0.23.3.1-01234567'
+        x64 = [f'zelium_{tag}_x64-{suffix}' for suffix in ('installer.exe', 'mini-installer.exe', 'windows.zip')]
+        arm64 = [f'zelium_{tag}_arm64-{suffix}' for suffix in ('installer.exe', 'windows.zip')]
+        code, calls = self.prune('zelium-windows', x64 + arm64 + ['SHA256SUMS.txt'], x64 + ['SHA256SUMS.txt'])
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [f'own release view {tag} -R zeliumhq/zelium-windows --json assets '
+                                 '--jq .assets[].name'] +
+                         [f'own release delete-asset {tag} {name} -R zeliumhq/zelium-windows --yes'
+                          for name in arm64])
+
+    def test_zelium_dev_only_its_windows_files(self):
+        uploaded = ['zelium-dev-windows-x64-installer.exe', 'zelium-dev-windows-x64.zip',
+                    'zelium-dev-windows-SHA256SUMS.txt']
+        code, calls = self.prune('zelium-dev', ['zelium-dev-linux-x86_64.tar.xz', 'zelium-dev-SHA256SUMS.txt',
+                                                'zelium-dev-windows-arm64-installer.exe'] + uploaded, uploaded)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[1:], ['dev release delete-asset dev zelium-dev-windows-arm64-installer.exe '
+                                     '-R zeliumhq/zelium --yes'])
+
+    def test_nothing_without_the_list(self):
+        for release_to, uploaded in (('zelium-windows', []), ('elsewhere', ['SHA256SUMS.txt'])):
+            with self.subTest(release_to=release_to):
+                code, calls = self.prune(release_to, ['SHA256SUMS.txt', 'old.zip'], uploaded)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(calls, [])
+
+    def test_after_both_uploads_from_their_lists(self):
+        order = list(steps(self.publish, 6))
+        prune = order.index('Remove files of earlier uploads')
+        self.assertLess(order.index('Publish to this repository'), prune)
+        self.assertLess(order.index("Publish to zelium's dev pre-release"), prune)
+        own = steps(self.publish, 6)['Publish to this repository']
+        self.assertIn('--clobber dist/*.exe dist/*.zip SHA256SUMS.txt', own)
+        self.assertIn('for file in dist/*.exe dist/*.zip SHA256SUMS.txt; do basename "$file"; done > uploaded.txt',
+                      own)
+        dev = steps(self.publish, 6)["Publish to zelium's dev pre-release"]
+        self.assertIn('--clobber "${files[@]}" \\\n              zelium-dev-windows-SHA256SUMS.txt', dev)
+        self.assertIn('printf \'%s\\n\' "${files[@]}" zelium-dev-windows-SHA256SUMS.txt > uploaded.txt', dev)
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -564,7 +1003,7 @@ class ThinltoStepsTest(unittest.TestCase):
         script = (STAGE_DIR / 'remote-cache.ps1').read_text()
         fetch = script.split('function Get-ThinltoArchive', 1)[1].split('\nfunction ', 1)[0]
         self.assertIn('Get-CacheSigner $BuildSigner', fetch)
-        self.assertIn('-max-size $ThinltoMaxSize', fetch)
+        self.assertIn("'-max-size', $ThinltoMaxSize", fetch)
 
     def test_only_the_job_that_packages_relinks_for_comparison(self):
         condition = TreeHandoffTest.condition(self.steps['Check the ThinLTO cache'])
@@ -643,11 +1082,9 @@ class ThinltoJobTest(unittest.TestCase):
                     self.assertNotIn('submodules', job)
 
     def test_condition(self):
-        hosted = json.dumps(list(gen_build_steps.HOSTED_RUNNERS), separators=(',', ':'))
         condition = ' '.join(self.job.split('    if: >-\n', 1)[1].split('\n    runs-on:', 1)[0].split())
         self.assertIn("inputs.cache == 'write'", condition)
         self.assertIn("github.ref == 'refs/heads/main'", condition)
-        self.assertIn(f"contains(fromJSON('{hosted}'), fromJSON(inputs.runs-on))", condition)
 
     def test_checks_before_signing(self):
         job = self.job

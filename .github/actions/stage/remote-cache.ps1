@@ -17,7 +17,13 @@ $CacheProxy = Join-Path $CacheDir 'bin' 'reapi-trust-proxy.exe'
 $CachePki = Join-Path $CacheDir 'pki'
 $CacheControl = Join-Path $CacheDir 'proxy.json'
 $CacheSummary = Join-Path $CacheDir 'summary.md'
-$CacheLog = Join-Path $CacheDir 'serve.log'
+# Each start of the proxy logs to a file of its own, serve-<n>.log, so that what a proxy that did
+# not get to serve logged neither hides behind the next one's log nor stands in for its stats. The
+# one that serves is in the process file (see Get-ProxyLog).
+$CacheLogFilter = 'serve-*.log'
+# What pull-manifest and pull-file said: a blob that did not match its digest is a SECURITY: line
+# there, as it is in the proxy's own log.
+$CachePullLog = Join-Path $CacheDir 'pull.log'
 # Which process the proxy is, for the steps after the one that starts it (see Get-ProxyProcess).
 $CacheProcessFile = Join-Path $CacheDir 'proxy.process.json'
 # The verified manifest the proxy loads, and the one it saves at the end.
@@ -75,11 +81,49 @@ function Add-CacheSummary([string] $Markdown) {
 }
 
 function Show-ProxyLog([int] $Lines = 60) {
-  if (Test-Path $CacheLog) {
+  $log = Get-ProxyLog
+  if ($log -and (Test-Path -LiteralPath $log)) {
     Write-Host '::group::reapi-trust-proxy log'
-    Get-Content $CacheLog -Tail $Lines | Write-Host
+    Get-Content -LiteralPath $log -Tail $Lines | Write-Host
     Write-Host '::endgroup::'
   }
+}
+
+# Runs reapi-trust-proxy's pull-manifest or pull-file with $Arguments, for Invoke-WithRetry (it
+# leaves the command's exit code in $LASTEXITCODE). What the command says goes to the log and to
+# pull.log, where a blob of the untrusted server that did not match its digest is a SECURITY: line.
+function Invoke-CachePull([string[]] $Arguments) {
+  New-Item -ItemType Directory -Force $CacheDir | Out-Null
+  & $CacheProxy @Arguments 2>&1 | ForEach-Object {
+    $line = "$_"
+    Add-Content -LiteralPath $CachePullLog -Value $line
+    Write-Host $line
+  }
+}
+
+# The SECURITY: lines of pull.log (see Invoke-CachePull).
+function Get-PullSecurityLines {
+  if (-not (Test-Path -LiteralPath $CachePullLog)) { return @() }
+  @(Select-String -LiteralPath $CachePullLog -SimpleMatch 'SECURITY:' | ForEach-Object Line)
+}
+
+# The SECURITY: lines of every log of this stage's proxy and of its pulls.
+function Get-CacheSecurityLines {
+  $logs = @(Get-ChildItem -LiteralPath $CacheDir -Filter $CacheLogFilter -File -ErrorAction SilentlyContinue |
+      ForEach-Object FullName)
+  if (Test-Path -LiteralPath $CachePullLog) { $logs += $CachePullLog }
+  if (-not $logs) { return @() }
+  @(Select-String -LiteralPath $logs -SimpleMatch 'SECURITY:' | ForEach-Object Line)
+}
+
+# Fails when a pull got a blob that did not match its digest, even in an attempt that a later one
+# made up for: the cache server is corrupt or tampered with, and the stage stops before it builds
+# anything. Stop-ReapiProxy fails the stage for the same lines, should anything get past this.
+function Assert-PullsUntampered {
+  $lines = @(Get-PullSecurityLines)
+  if (-not $lines) { return }
+  foreach ($line in $lines) { Write-Host "::error::$line" }
+  throw "SECURITY: CAS SHA-256 mismatch detected: the cache server sent $($lines.Count) blob(s) that did not match their digests. Nothing of this stage is signed or published. Check the cache server."
 }
 
 function Remove-CacheCredentials {
@@ -129,13 +173,27 @@ function Get-ProxyEnvironment {
   @($variables.Keys | Where-Object { -not (Test-ProxySecretName $_) } | ForEach-Object { "$_=$($variables[$_])" })
 }
 
-# Records which process the proxy is, and when it started serving (see Assert-ProxyServing).
-function Save-ProxyProcess([System.Diagnostics.Process] $Process) {
+# Records which process the proxy is, the log it writes, and when it started serving (see
+# Assert-ProxyServing).
+function Save-ProxyProcess([System.Diagnostics.Process] $Process, [string] $Log = (Get-ProxyLog)) {
   [ordered]@{
     pid     = $Process.Id
     started = $Process.StartTime.ToUniversalTime().Ticks
     saved   = [DateTime]::UtcNow.Ticks
+    log     = $Log
   } | ConvertTo-Json -Compress | Set-Content -LiteralPath $CacheProcessFile
+}
+
+# The log of the proxy that this stage started last (see Save-ProxyProcess), or $null.
+function Get-ProxyLog {
+  if (-not (Test-Path -LiteralPath $CacheProcessFile)) { return $null }
+  try {
+    $log = (Get-Content -Raw -LiteralPath $CacheProcessFile | ConvertFrom-Json).log
+    if ($log) { return [string]$log }
+  } catch {
+    Write-Host "Cannot tell which log reapi-trust-proxy writes: $_"
+  }
+  $null
 }
 
 # The proxy this stage started, while it runs, or $null. A process that has since taken its PID
@@ -203,7 +261,10 @@ function Initialize-DetachedProcess {
 # exited before it served.
 function Start-ProxyProcess([string[]] $Arguments) {
   Remove-Item -Force -ErrorAction SilentlyContinue $CacheControl, $CacheProcessFile
-  $out = Join-Path $CacheDir 'serve.out'
+  New-Item -ItemType Directory -Force $CacheDir | Out-Null
+  $start = @(Get-ChildItem -LiteralPath $CacheDir -Filter $CacheLogFilter -File -ErrorAction SilentlyContinue).Count + 1
+  $log = Join-Path $CacheDir "serve-$start.log"
+  $out = Join-Path $CacheDir "serve-$start.out"
   if ($IsWindows) {
     # Not Start-Process, which passes the proxy this shell's stdout and stderr, so that the runner
     # kills it when this step ends (see detached-process.cs). Started this way, it outlives the
@@ -211,7 +272,7 @@ function Start-ProxyProcess([string[]] $Arguments) {
     # stops siso at the deadline never reaches it.
     Initialize-DetachedProcess
     $process = [ZeliumDetachedProcess]::Start($CacheProxy, (ConvertTo-CommandLine (@($CacheProxy) + $Arguments)),
-      $CacheDir, [string[]](Get-ProxyEnvironment), $out, $CacheLog)
+      $CacheDir, [string[]](Get-ProxyEnvironment), $out, $log)
   } else {
     # For a try of these scripts elsewhere; the stage itself runs on Windows.
     $saved = @{}
@@ -221,13 +282,13 @@ function Start-ProxyProcess([string[]] $Arguments) {
     }
     try {
       $process = Start-Process -FilePath $CacheProxy -ArgumentList (ConvertTo-CommandLine $Arguments) `
-        -RedirectStandardOutput $out -RedirectStandardError $CacheLog -PassThru
+        -RedirectStandardOutput $out -RedirectStandardError $log -PassThru
     } finally {
       foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     }
     $null = $process.Handle  # keeps the exit code readable
   }
-  Save-ProxyProcess $process
+  Save-ProxyProcess $process $log
   $deadline = (Get-Date).AddSeconds(90)
   while (-not (Test-Path $CacheControl)) {
     if ($process.HasExited) {
@@ -261,6 +322,7 @@ function Get-WarmManifests([string] $Slot, [string] $WarmKey, [string[]] $Upstre
   $signer = Get-CacheSigner $WarmSigner
   New-Item -ItemType Directory -Force $CacheDir | Out-Null
   $count = 0
+  $corrupt = $false
   for ($i = 1; $i -le $WarmMaxShards; $i++) {
     $warmSlot = "$Slot.helium-$WarmKey.shard-$i"
     if ($warmSlot.Length -gt 64) {
@@ -269,13 +331,15 @@ function Get-WarmManifests([string] $Slot, [string] $WarmKey, [string[]] $Upstre
     }
     $file = Join-Path $CacheDir "warm-$i.zst"
     Remove-Item -Force -ErrorAction SilentlyContinue $file
+    $tampered = @(Get-PullSecurityLines).Count
     try {
       Invoke-WithRetry "Downloading the warm-up manifest of shard $i" -Attempts 2 {
-        & $CacheProxy pull-manifest -slot $warmSlot -out $file -allow-missing @Upstream
+        Invoke-CachePull (@('pull-manifest', '-slot', $warmSlot, '-out', $file, '-allow-missing') + $Upstream)
       }
     } catch {
       Write-Host "::warning::$_; not looking for more warm-up manifests"
       Remove-Item -Force -ErrorAction SilentlyContinue $file
+      if (@(Get-PullSecurityLines).Count -gt $tampered) { $corrupt = $true }
       break
     }
     if (-not (Test-Path $file)) { continue }
@@ -297,14 +361,21 @@ function Get-WarmManifests([string] $Slot, [string] $WarmKey, [string[]] $Upstre
     }
     Remove-Item -Force -ErrorAction SilentlyContinue $file
   }
-  $result.Note = if ($count) { "$count verified (signed by $signer) for Helium $WarmKey" } else { "none for Helium $WarmKey" }
+  $result.Note = if ($corrupt) {
+    "**corrupt**: the cache server sent a manifest that does not match its digest"
+  } elseif ($count) {
+    "$count verified (signed by $signer) for Helium $WarmKey"
+  } else {
+    "none for Helium $WarmKey"
+  }
   $result
 }
 
 # The linker's ThinLTO cache that main's last build published for $Slot (README.md, "ThinLTO
 # cache"), in <slot>.thinlto, verified as build-steps.yml's on main, moved to $Out for build.py to
 # unpack. Whatever goes wrong, the build links without it. Returns its status (missing, reset,
-# unreachable, verified, unverified or unchecked), the SHA-256 of what it verified (build.py
+# unreachable, corrupt (bytes that do not match their digest, which Assert-PullsUntampered fails
+# the stage for), verified, unverified or unchecked), the SHA-256 of what it verified (build.py
 # unpacks nothing else) and a note for the summary.
 function Get-ThinltoArchive([string] $Slot, [string] $Out, [string[]] $Upstream) {
   $tslot = "$Slot.thinlto"
@@ -312,15 +383,22 @@ function Get-ThinltoArchive([string] $Slot, [string] $Out, [string[]] $Upstream)
   $result = [pscustomobject]@{ Status = ''; Note = ''; Sha256 = '' }
   New-Item -ItemType Directory -Force $CacheDir | Out-Null
   Remove-Item -Force -ErrorAction SilentlyContinue $Out, $file
+  $tampered = @(Get-PullSecurityLines).Count
   try {
     Invoke-WithRetry 'Downloading the ThinLTO cache' -Attempts 2 {
-      & $CacheProxy pull-file -slot $tslot -out $file -allow-missing -max-size $ThinltoMaxSize -timeout 20m @Upstream
+      Invoke-CachePull (@('pull-file', '-slot', $tslot, '-out', $file, '-allow-missing', '-max-size', $ThinltoMaxSize,
+          '-timeout', '20m') + $Upstream)
     }
   } catch {
     Remove-Item -Force -ErrorAction SilentlyContinue $file
     Write-Host "::warning::$_; linking without the ThinLTO cache"
-    $result.Status = 'unreachable'
-    $result.Note = 'not fetched: the cache server did not send it'
+    if (@(Get-PullSecurityLines).Count -gt $tampered) {
+      $result.Status = 'corrupt'
+      $result.Note = '**corrupt**: the cache server sent bytes that do not match their digest'
+    } else {
+      $result.Status = 'unreachable'
+      $result.Note = 'not fetched: the cache server did not send it'
+    }
     return $result
   }
   if (-not (Test-Path -LiteralPath $file)) {
@@ -374,6 +452,8 @@ function Get-ThinltoArchive([string] $Slot, [string] $Out, [string[]] $Upstream)
 #                manifest is not loaded
 #   unloadable   verified, but the proxy cannot load it (reapi-trust-proxy inspect fails)
 #   unreachable  the server's manifest could not be fetched
+# A pull that got bytes which do not match their digest fails the step instead (see
+# Assert-PullsUntampered).
 function Start-ReapiProxy([string] $Mode, [string] $Slot, [string] $Signer = $BuildSigner, [string] $WarmKey = '',
   [string] $ThinltoOut = '') {
   Register-CacheEndpointMasks
@@ -395,8 +475,10 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot, [string] $Signer = $Bu
   }
 
   New-Item -ItemType Directory -Force $CachePki | Out-Null
-  Remove-Item -Force -ErrorAction SilentlyContinue $CacheControl, $CacheSummary, $CacheLog, $CacheLoaded, $CacheSaved
-  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir 'warm-*.zst')
+  Remove-Item -Force -ErrorAction SilentlyContinue $CacheControl, $CacheProcessFile, $CacheSummary, $CachePullLog,
+    $CacheLoaded, $CacheSaved
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir 'warm-*.zst'), (Join-Path $CacheDir $CacheLogFilter),
+    (Join-Path $CacheDir 'serve-*.out')
   $pki = [ordered]@{
     'ca.crt'     = $env:ZELIUM_CACHE_CA_CERT
     'client.crt' = $env:ZELIUM_CACHE_CLIENT_CERT
@@ -413,14 +495,16 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot, [string] $Signer = $Bu
   $base = 'missing'
   try {
     Invoke-WithRetry 'Downloading the cache manifest' -Attempts 3 {
-      & $CacheProxy pull-manifest -slot $Slot -out $CacheLoaded -allow-missing @upstream
+      Invoke-CachePull (@('pull-manifest', '-slot', $Slot, '-out', $CacheLoaded, '-allow-missing') + $upstream)
     }
   } catch {
     # Nothing known of the server's manifest, so this stage's must not replace it.
     $base = 'unreachable'
-    Write-Host "::warning::$_; building without the cache's earlier results"
     Remove-Item -Force -ErrorAction SilentlyContinue $CacheLoaded
+    Assert-PullsUntampered
+    Write-Host "::warning::$_; building without the cache's earlier results"
   }
+  Assert-PullsUntampered
 
   # Only a manifest that this repository's main branch signed on a GitHub-hosted runner is
   # loaded; anything else starts the proxy with no action results at all (fail closed).
@@ -489,6 +573,12 @@ function Start-ReapiProxy([string] $Mode, [string] $Slot, [string] $Signer = $Bu
       Remove-Item -Force -ErrorAction SilentlyContinue $ThinltoOut
       $thinlto = [pscustomobject]@{ Status = 'failed'; Note = 'not loaded: an error (see the log)'; Sha256 = '' }
     }
+  }
+  # The warm-up manifests and the ThinLTO cache come from the same server.
+  if (@(Get-PullSecurityLines)) {
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $CacheDir 'warm-*.zst')
+    if ($ThinltoOut) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $ThinltoOut }
+    Assert-PullsUntampered
   }
 
   $serve = @('serve', '-listen', $CacheListen, '-expected-slot', $Slot,
@@ -566,10 +656,11 @@ function Stop-ReapiProxy([string] $Mode, [string] $Base) {
     Write-Host "::warning::reapi-trust-proxy $($process.Id) is still running; killing it"
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
   }
-  # A proxy that died still logged what it saw.
-  if (-not $stats -and (Test-Path $CacheLog)) {
+  # A proxy that died still logged what it saw: the one that served, never one started before it.
+  $log = Get-ProxyLog
+  if (-not $stats -and $log -and (Test-Path -LiteralPath $log)) {
     $saved = $false
-    $line = Select-String -LiteralPath $CacheLog -Pattern 'final stats: (\{.*\})' | Select-Object -Last 1
+    $line = Select-String -LiteralPath $log -Pattern 'final stats: (\{.*\})' | Select-Object -Last 1
     if ($line) { $stats = $line.Matches[0].Groups[1].Value | ConvertFrom-Json }
   }
   Show-ProxyLog
@@ -578,12 +669,13 @@ function Stop-ReapiProxy([string] $Mode, [string] $Base) {
   $mismatches = $stats.cas_mismatch_count
   if ($mismatches -isnot [long] -and $mismatches -isnot [int]) { $mismatches = -1 }
   $writes = if ($stats) { [long]$stats.ac_writes } else { 0 }
-  $security = @(if (Test-Path $CacheLog) { Select-String -LiteralPath $CacheLog -SimpleMatch 'SECURITY:' })
+  # Every start's log and the pulls', which the proxy's count does not cover.
+  $security = @(Get-CacheSecurityLines)
   "writes=$writes" >> $env:GITHUB_OUTPUT
   "mismatches=$mismatches" >> $env:GITHUB_OUTPUT
 
   if ($mismatches -gt 0 -or $security.Count -gt 0) {
-    foreach ($match in $security) { Write-Host "::error::$($match.Line)" }
+    foreach ($line in $security) { Write-Host "::error::$line" }
     Write-Host "::error::SECURITY: CAS SHA-256 mismatch detected: the cache server sent blobs that did not match their digests ($mismatches, $($security.Count) logged). siso built those steps itself, but this stage's manifest is neither signed nor published. Check the cache server."
     Add-CacheSummary @"
 > [!CAUTION]

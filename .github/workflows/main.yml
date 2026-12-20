@@ -16,12 +16,9 @@ on:
         default: x64
       runner:
         description: >-
-          Runner label (windows-2025, or a larger runner's name), or a JSON array of labels for
-          a self-hosted runner, e.g. ["self-hosted","windows","x64"]
+          The GitHub-hosted runner's label: windows-2025, another of GitHub's Windows images, or a
+          larger runner's name (which only reads the remote cache)
         default: windows-2025
-      job-minutes:
-        description: Minutes per job; 360 is GitHub-hosted's limit, a self-hosted runner can take more
-        default: '360'
       profile:
         description: official is the release build (LTO, PGO); fast only checks that it builds
         type: choice
@@ -38,8 +35,8 @@ on:
       release-to:
         description: >-
           zelium-windows: a pre-release of this repository, tagged <helium version>-<zelium commit>.
-          zelium-dev: replace the Windows files of zeliumhq/zelium's dev pre-release (needs a token
-          that can write to zeliumhq/zelium).
+          zelium-dev: replace the Windows files of zeliumhq/zelium's dev pre-release (needs the
+          secret ZELIUM_REPO_TOKEN, a token that can write to zeliumhq/zelium).
         type: choice
         options: [zelium-windows, zelium-dev]
         default: zelium-windows
@@ -70,32 +67,35 @@ permissions:
   contents: read
 
 jobs:
+  # What the build is of. zeliumhq/zelium is public: no job but publish (zelium-dev) needs a token
+  # for it. This job runs no code of the zelium commit, which may be any branch (the check job
+  # does), and has no secret.
   prepare:
-    name: Check the sources
+    name: Resolve the sources
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       zelium-sha: ${{ steps.resolve.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       warm-key: ${{ steps.resolve.outputs.warm-key }}
       arches: ${{ steps.resolve.outputs.arches }}
-      runs-on: ${{ steps.resolve.outputs.runs-on }}
       repro-slot: ${{ steps.resolve.outputs.repro-slot }}
       repro-shards: ${{ steps.resolve.outputs.repro-shards }}
     steps:
-      - name: Check the inputs and secrets
+      - name: Check the inputs
         env:
-          HAS_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN != '' }}
           PROFILE: ${{ inputs.profile }}
           DO_RELEASE: ${{ inputs.do-release || inputs.release-check }}
           CONFLICT: ${{ inputs.do-release && inputs.release-check }}
-          JOB_MINUTES: ${{ inputs.job-minutes }}
           REPRO: ${{ inputs.repro }}
           ARCH: ${{ inputs.arch }}
           RUNNER: ${{ inputs.runner }}
         run: |
-          if [ "$HAS_TOKEN" != true ]; then
-            echo "::error::Set the secret ZELIUM_REPO_TOKEN to a token that can read zeliumhq/zelium"
+          # One label of a GitHub-hosted runner, which build-steps.yml's jobs run on as it is.
+          if ! [[ "$RUNNER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::runner must be the label of a GitHub-hosted runner, such as windows-2025"
             exit 1
           fi
           if [ "$CONFLICT" = true ]; then
@@ -113,21 +113,17 @@ jobs:
             echo "::error::A repro build is official x64 on windows-2025, and never released"
             exit 1
           fi
-          case "$JOB_MINUTES" in
-            ''|*[!0-9]*) echo "::error::job-minutes must be a number"; exit 1 ;;
-          esac
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
 
       - name: Check out zelium
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: zeliumhq/zelium
           ref: ${{ inputs.zelium-ref }}
-          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
           path: zelium
           persist-credentials: false
 
@@ -148,10 +144,6 @@ jobs:
             both) arches='["x64","arm64"]' ;;
             *) arches="[\"$ARCH\"]" ;;
           esac
-          case "$RUNNER" in
-            \[*) runs_on=$(jq -c . <<< "$RUNNER") ;;
-            *) runs_on=$(jq -cn --arg label "$RUNNER" '$label') ;;
-          esac
           # A repro build's slot, this run's own (README.md, "Reproducible builds"), and its shards'
           # under it, which have to fit reapi-trust-proxy's 64 characters.
           warm_key="$version-${helium_chromium:0:12}"
@@ -168,14 +160,37 @@ jobs:
             echo "tag=$version-${sha:0:8}"
             echo "warm-key=$warm_key"
             echo "arches=$arches"
-            echo "runs-on=$runs_on"
             echo "repro-slot=$repro_slot"
             echo "repro-shards=$(seq -s, 1 "$shards" | sed 's/.*/[&]/')"
           } >> "$GITHUB_OUTPUT"
-          echo "zelium $sha, Helium $version, $ARCH on $runs_on"
+          echo "zelium $sha, Helium $version, $ARCH on $RUNNER"
           if [ "$REPRO" = true ]; then
             echo "Repro build: $shards shards into $repro_slot.helium-$warm_key.shard-N" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+
+  # Everything that can fail before compiling, in a few minutes. It runs code of the zelium commit
+  # being built (scripts/check_patches.py, and scripts/apply_i18n.py through tools/patch_check.py),
+  # which may be any branch: so it has no secret, a token that can only read this public
+  # repository, and no output that a later job takes.
+  check:
+    name: Check the sources
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out zelium
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: zeliumhq/zelium
+          ref: ${{ needs.prepare.outputs.zelium-sha }}
+          path: zelium
+          persist-credentials: false
 
       # zelium's patches are written against one helium-chromium; helium-windows must pin it.
       - name: Check that helium-windows pins zelium's Helium
@@ -228,17 +243,16 @@ jobs:
           HAS_CACHE: >-
             ${{ secrets.ZELIUM_CACHE_ENDPOINT != '' && secrets.ZELIUM_CACHE_CA_CERT != '' &&
             secrets.ZELIUM_CACHE_CLIENT_CERT != '' && secrets.ZELIUM_CACHE_CLIENT_KEY != '' }}
-          GH_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
           RUNNER: ${{ inputs.runner }}
           SHA: ${{ needs.prepare.outputs.zelium-sha }}
           REPRO: ${{ inputs.repro }}
         run: |
           # GitHub's own Windows images, by their exact labels. A larger runner's label is a name
-          # this organization picked, which a self-hosted runner can carry too, and a JSON array
-          # of labels is a self-hosted runner: those builds only read. The cache-N jobs of
-          # build-steps.yml check the same list (HOSTED_RUNNERS in tools/gen_build_steps.py)
-          # before they sign anything.
+          # this organization picked, which a self-hosted runner could carry too: those builds
+          # only read. This is the only place that grants write mode, which the cache-N jobs of
+          # build-steps.yml require before they sign anything.
           case "$RUNNER" in
             windows-2025 | windows-2022 | windows-latest | windows-11-arm) hosted=true ;;
             *) hosted=false ;;
@@ -370,18 +384,17 @@ jobs:
       # From zelium's main, whatever commit is built: a branch never supplies the proxy's code.
       - name: Check out reapi-trust-proxy
         if: steps.mode.outputs.mode != 'off'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: zeliumhq/zelium
           ref: main
-          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
           path: zelium
           sparse-checkout: tools/reapi-trust-proxy
           persist-credentials: false
 
       # No Actions cache: its GOCACHE holds compiled packages that go.sum does not check, and a
       # stage job of an untrusted zelium commit can write main's cache scope.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.mode.outputs.mode != 'off'
         with:
           go-version-file: zelium/tools/reapi-trust-proxy/go.mod
@@ -413,7 +426,7 @@ jobs:
           echo "sha256-linux=$linux_sha" >> "$GITHUB_OUTPUT"
 
       # A chain of stages can take days, and "Re-run failed jobs" comes later still.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.mode.outputs.mode != 'off'
         with:
           name: reapi-trust-proxy
@@ -426,7 +439,7 @@ jobs:
   # what it compiled under this run's slot. One that fails leaves its compiles to the build.
   repro-shards:
     name: Repro shard ${{ matrix.shard }}
-    needs: [prepare, cache]
+    needs: [prepare, check, cache]
     if: inputs.repro
     strategy:
       matrix:
@@ -438,7 +451,12 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/warm-helium-shard.yml
-    secrets: inherit
+    # A repro build's cache mode is never off (see the cache job): zelium's main, from main.
+    secrets:
+      ZELIUM_CACHE_ENDPOINT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+      ZELIUM_CACHE_CA_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+      ZELIUM_CACHE_CLIENT_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+      ZELIUM_CACHE_CLIENT_KEY: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
     with:
       shard: ${{ matrix.shard }}
       shards: ${{ strategy.job-total }}
@@ -450,10 +468,11 @@ jobs:
 
   build:
     name: Build ${{ matrix.arch }}
-    needs: [prepare, cache, repro-shards]
+    needs: [prepare, check, cache, repro-shards]
     # After a repro build's shards, whichever of them succeeded; or none, in any other build.
     if: >-
-      !cancelled() && needs.prepare.result == 'success' && needs.cache.result == 'success'
+      !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' &&
+      needs.cache.result == 'success'
     strategy:
       matrix:
         arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
@@ -466,13 +485,29 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/build-steps.yml
-    secrets: inherit
+    # Every stage runs the build's code as the runner's administrator. The cache's credentials go
+    # only to a build that uses the cache, which the cache job allows for a zelium commit on
+    # zelium's main alone; the signing credentials only to a release from main, whose commit the
+    # cache job checked the same way. Anything else gets them empty.
+    secrets:
+      ZELIUM_CACHE_ENDPOINT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+      ZELIUM_CACHE_CA_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+      ZELIUM_CACHE_CLIENT_CERT: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+      ZELIUM_CACHE_CLIENT_KEY: ${{ needs.cache.outputs.mode != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
+      AZURE_TENANT_ID: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.AZURE_TENANT_ID || '' }}
+      AZURE_CLIENT_ID: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_ID || '' }}
+      AZURE_CLIENT_SECRET: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.AZURE_CLIENT_SECRET || '' }}
+      AZURE_SIGNING_ENDPOINT: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ENDPOINT || '' }}
+      AZURE_SIGNING_ACCOUNT: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_ACCOUNT || '' }}
+      AZURE_SIGNING_CERTIFICATE_NAME: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.AZURE_SIGNING_CERTIFICATE_NAME || '' }}
+      WINDOWS_PFX_BASE64: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_BASE64 || '' }}
+      WINDOWS_PFX_PASSWORD: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.WINDOWS_PFX_PASSWORD || '' }}
+      EVS_PASSWD: ${{ inputs.do-release && !inputs.release-check && !inputs.repro && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
     with:
       arch: ${{ matrix.arch }}
       profile: ${{ inputs.profile }}
       zelium-sha: ${{ needs.prepare.outputs.zelium-sha }}
-      runs-on: ${{ needs.prepare.outputs.runs-on }}
-      job-minutes: ${{ fromJSON(inputs.job-minutes) }}
+      runs-on: ${{ inputs.runner }}
       cache: ${{ needs.cache.outputs.mode }}
       proxy-sha256-windows: ${{ needs.cache.outputs.proxy-sha256-windows }}
       proxy-sha256-linux: ${{ needs.cache.outputs.proxy-sha256-linux }}
@@ -519,7 +554,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: zelium-windows-*
           path: dist
@@ -554,7 +589,7 @@ jobs:
           done
           sha256sum -- *.exe *.zip > ../SHA256SUMS.txt
           echo "digest=$(sha256sum ../SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         id: provenance
         with:
           subject-path: |
@@ -629,7 +664,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: zelium-windows-*
           path: dist
@@ -715,12 +750,15 @@ jobs:
             tag || return 1
             if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true ] || exit 1
-              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*.exe dist/*.zip SHA256SUMS.txt
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*.exe dist/*.zip SHA256SUMS.txt &&
+                gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md > /dev/null
             else
               gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
                 --title "Zelium $TAG" --notes-file notes.md dist/*.exe dist/*.zip SHA256SUMS.txt
             fi
           }
+          # What the release has to hold afterwards: Remove files of earlier uploads.
+          for file in dist/*.exe dist/*.zip SHA256SUMS.txt; do basename "$file"; done > uploaded.txt
           # A release created before an upload failed is found the next time.
           for attempt in 1 2 3 4; do
             publish && break
@@ -734,11 +772,17 @@ jobs:
               echo "::warning::Could not delete refs/zelium-builds/$GITHUB_RUN_ID"
           fi
 
+      # ZELIUM_REPO_TOKEN is only for this step and the next: zeliumhq/zelium is public, and only
+      # writing to its releases takes a token.
       - name: Publish to zelium's dev pre-release
         if: inputs.release-to == 'zelium-dev'
         env:
-          GH_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          GH_TOKEN: ${{ inputs.release-to == 'zelium-dev' && secrets.ZELIUM_REPO_TOKEN || '' }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Set the secret ZELIUM_REPO_TOKEN to a token that can write to zeliumhq/zelium's releases"
+            exit 1
+          fi
           shopt -s nullglob
           files=()
           for file in dist/zelium_*-installer.exe dist/zelium_*-windows.zip; do
@@ -756,5 +800,47 @@ jobs:
               zelium-dev-windows-SHA256SUMS.txt && break
             [ "$attempt" -lt 4 ] || exit 1
             echo "::warning::Uploading to the dev release failed (attempt $attempt of 4); trying again"
+            sleep $((15 * attempt))
+          done
+          printf '%s\n' "${files[@]}" zelium-dev-windows-SHA256SUMS.txt > uploaded.txt
+
+      # gh release upload --clobber replaces the files of the same name and leaves the others: a
+      # file of an earlier upload that this one does not have (an architecture this build did not
+      # make) would stay beside checksums that do not list it. Whatever this upload did not bring
+      # goes; in zelium's dev pre-release, only among its Windows files.
+      - name: Remove files of earlier uploads
+        env:
+          RELEASE_TO: ${{ inputs.release-to }}
+          OWN_TOKEN: ${{ github.token }}
+          DEV_TOKEN: ${{ inputs.release-to == 'zelium-dev' && secrets.ZELIUM_REPO_TOKEN || '' }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          case "$RELEASE_TO" in
+            zelium-windows) export GH_TOKEN=$OWN_TOKEN; repo=$GITHUB_REPOSITORY tag=$TAG prefix= ;;
+            zelium-dev) export GH_TOKEN=$DEV_TOKEN; repo=zeliumhq/zelium tag=dev prefix=zelium-dev-windows- ;;
+            *) echo "::error::unknown release-to '$RELEASE_TO'"; exit 1 ;;
+          esac
+          if ! [ -s uploaded.txt ]; then
+            echo "::error::The publish step left no list of what it uploaded"
+            exit 1
+          fi
+          prune() {
+            local names name
+            names=$(gh release view "$tag" -R "$repo" --json assets --jq '.assets[].name') || return 1
+            while IFS= read -r name; do
+              case "$name" in
+                '') continue ;;
+                "$prefix"*) ;;
+                *) continue ;;
+              esac
+              ! grep -qxF -- "$name" uploaded.txt || continue
+              gh release delete-asset "$tag" "$name" -R "$repo" --yes || return 1
+              echo "Removed $name, which this upload did not replace"
+            done <<< "$names"
+          }
+          for attempt in 1 2 3 4; do
+            prune && break
+            [ "$attempt" -lt 4 ] || exit 1
+            echo "::warning::Removing earlier files from $repo's $tag failed (attempt $attempt of 4); trying again"
             sleep $((15 * attempt))
           done

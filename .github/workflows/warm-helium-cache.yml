@@ -68,7 +68,6 @@ jobs:
           TAG: ${{ inputs.helium-tag }}
           SHARDS: ${{ inputs.shards }}
           GH_TOKEN: ${{ github.token }}
-          ZELIUM_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
           HAS_CACHE: >-
             ${{ secrets.ZELIUM_CACHE_ENDPOINT != '' && secrets.ZELIUM_CACHE_CA_CERT != '' &&
             secrets.ZELIUM_CACHE_CLIENT_CERT != '' && secrets.ZELIUM_CACHE_CLIENT_KEY != '' }}
@@ -77,8 +76,8 @@ jobs:
             echo "::error::the cache warm-up runs on main only, not on ${GITHUB_REF}"
             exit 1
           fi
-          if [ "$HAS_CACHE" != true ] || [ -z "$ZELIUM_TOKEN" ]; then
-            echo "::error::the warm-up needs ZELIUM_REPO_TOKEN and the four ZELIUM_CACHE_* secrets"
+          if [ "$HAS_CACHE" != true ]; then
+            echo "::error::the warm-up needs the four ZELIUM_CACHE_* secrets"
             exit 1
           fi
           if ! [[ "$TAG" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}$ ]]; then
@@ -138,8 +137,8 @@ jobs:
             echo "::error::helium-windows ${TAG} pins no helium-chromium commit"
             exit 1
           fi
-          # zelium's main, as main.yml builds it; zeliumhq/zelium is private.
-          zelium="$(GH_TOKEN="$ZELIUM_TOKEN" api repos/zeliumhq/zelium/commits/main --jq .sha)"
+          # zelium's main, as main.yml builds it.
+          zelium="$(api repos/zeliumhq/zelium/commits/main --jq .sha)"
           if ! [[ "$zelium" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::could not resolve zeliumhq/zelium's main"
             exit 1
@@ -177,17 +176,16 @@ jobs:
       proxy-sha256-linux: ${{ steps.build-proxy.outputs.sha256-linux }}
     steps:
       - name: Check out reapi-trust-proxy
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: zeliumhq/zelium
           ref: main
-          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
           path: zelium
           sparse-checkout: tools/reapi-trust-proxy
           persist-credentials: false
 
       # No Actions cache: its GOCACHE holds compiled packages that go.sum does not check.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: zelium/tools/reapi-trust-proxy/go.mod
           cache: false
@@ -212,7 +210,7 @@ jobs:
           echo "sha256-windows=$(sha256sum "$out/reapi-trust-proxy.exe" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "sha256-linux=$(sha256sum "$out/reapi-trust-proxy" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reapi-trust-proxy
           path: ${{ runner.temp }}/reapi-trust-proxy/
@@ -232,7 +230,12 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/warm-helium-shard.yml
-    secrets: inherit
+    # The check job runs this workflow from main only, on zelium's main.
+    secrets:
+      ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+      ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+      ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+      ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
     with:
       shard: ${{ matrix.shard }}
       shards: ${{ fromJSON(needs.check.outputs.shards) }}

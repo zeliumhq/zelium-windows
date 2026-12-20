@@ -73,13 +73,16 @@ that only a Windows build needs. Each goes once Helium moves to a Chromium that 
 `main.yml` first runs, on a Linux runner and in a few minutes, everything that can fail before
 compiling: the Helium alignment, zelium's `scripts/check_patches.py`, and every patch against the
 real Windows sources (`tools/patch_check.py`, which streams only the files the patches touch out
-of the published archives). Then each Windows stage builds until its job's time is nearly up and
+of the published archives). That `check` job runs the scripts of the zelium commit being built,
+so it gets no secret, and no later job takes anything from it but whether it passed. Then each
+Windows stage builds until its job's time is nearly up and
 hands the tree (tens of GB, zipped) to the next as an artifact. At that deadline `build.py`
 interrupts siso once and waits for it to save its state (`.siso_fs_state`), so the next stage
 builds only what is left (`zelium_windows/stage.py`). The stage that finishes packages
 if it has an hour left; otherwise a last job does. Once packaged, the tree artifact is deleted.
 
-Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runner`, `job-minutes`,
+Inputs: `zelium-ref` (default `main`), `arch` (`x64`, `arm64` or `both`), `runner` (one
+GitHub-hosted runner label, default `windows-2025`: [Runners](#runners-and-what-a-build-costs)),
 `profile` (`official`, or `fast` to only check that it builds: no LTO, no PGO, no symbols),
 `do-release` and `release-to` (a pre-release here, tagged `<helium version>-<zelium commit>`, or the
 Windows files of zelium's `dev` pre-release), `use-cache` (on by default: the remote cache below,
@@ -119,6 +122,11 @@ tag and deletes the ref. If the ref could not be made and the workflows changed,
 and prints the command that makes the tag with a token that may change workflows; run it and
 re-run the job.
 
+When the pre-release exists already (a re-run here, or zelium's `dev`), `publish` replaces the
+files of the same names and then removes those an earlier upload left that this one did not
+replace, such as the arm64 files after an x64-only build. Here it also refreshes the notes; in
+zelium's `dev` pre-release it touches only the `zelium-dev-windows-` files.
+
 ### Remote cache
 
 With the `ZELIUM_CACHE_*` secrets set and `use-cache` on, siso looks each step up in zelium's
@@ -130,7 +138,8 @@ nothing is executed remotely. The cache server is treated as untrusted storage. 
 
 - hashes every blob the server sends and rejects any that does not match its digest. siso then
   builds that step itself, but the stage fails with `SECURITY: CAS SHA-256 mismatch detected`
-  and its results are not published;
+  and its results are not published. A mismatch in what the stage pulls before it builds (the
+  manifest, the warm-up manifests, the ThinLTO archive) fails the stage at once;
 - never takes an action result (which outputs a step has) from the server. It takes them from
   this build, and from the slot's manifest (`win-<arch>-<profile>`) only if
   `gh attestation verify` shows that this repository's `build-steps.yml` signed it on `main` on
@@ -141,7 +150,7 @@ nothing is executed remotely. The cache server is treated as untrusted storage. 
 
 The cache is only for zelium commits on zelium's `main`. A build of any other commit (a branch,
 a pull request) does not use it at all: that code runs as the runner's administrator, beside the
-proxy and its mTLS key. Only a run from `main` on one of GitHub's standard Windows runners
+proxy and its mTLS key, so its stages do not even get the cache's secrets. Only a run from `main` on one of GitHub's standard Windows runners
 (`windows-2025`, `windows-2022`, `windows-latest`, `windows-11-arm`) writes to the cache. Each of
 its stages saves the merged manifest, and the `cache-N` job after the stage checks it
 (`reapi-trust-proxy inspect`), signs it (`actions/attest-build-provenance`) and uploads it. That
@@ -296,13 +305,23 @@ Changing the link flags also invalidates the previous ThinLTO archive.
 
 | Name | |
 | --- | --- |
-| `ZELIUM_REPO_TOKEN` (secret) | **required**: a fine-grained token with Contents read on zeliumhq/zelium; read and write for `release-to: zelium-dev` |
+| `ZELIUM_REPO_TOKEN` (secret) | optional, only for `release-to: zelium-dev`: a fine-grained token with Contents read and write on zeliumhq/zelium. zeliumhq/zelium is public: reading it needs no token |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_CERTIFICATE_NAME` (secrets) | optional: sign with Azure Artifact Signing. All six or none |
 | `WINDOWS_PFX_BASE64`, `WINDOWS_PFX_PASSWORD` (secrets) | optional: sign with a certificate file instead (`base64 -w0 cert.pfx`) |
 | `EVS_PASSWD` (secret), `EVS_ACCOUNT_NAME` (variable) | optional: castLabs VMP signing for Widevine |
 | `ZELIUM_CACHE_ENDPOINT`, `ZELIUM_CACHE_CA_CERT`, `ZELIUM_CACHE_CLIENT_CERT`, `ZELIUM_CACHE_CLIENT_KEY` (secrets) | optional: the remote cache, `grpcs://host:port` and the PEM files of its mTLS client. All four or none |
 
 Without signing secrets the packages are unsigned and SmartScreen warns on first run.
+
+Each job gets only the secrets it uses, and the workflow calls pass them explicitly, never
+`secrets: inherit`. `ZELIUM_REPO_TOKEN` reaches only the `publish` job of a run with
+`release-to: zelium-dev`; the cache secrets reach a stage only when the `cache` job chose to use
+the cache, and the signing secrets only the packaging of a release from `main`. The `prepare` and
+`check` jobs get none. A repository secret can still be read by a workflow on any branch of this
+repository, so anyone who may push a branch here can read it. Keep that to people you trust, or
+keep the zelium-dev token and the cache secrets in an environment that only `main` may deploy to
+(Settings, Environments, Deployment branches). The jobs that use them then have to name that
+environment, and a run from another branch fails at those jobs instead of reading the secrets.
 
 ### Runners and what a build costs
 
@@ -326,10 +345,6 @@ debug symbols (zelium publishes none), which keeps the PDB of `chrome.dll` small
   should finish in one or two stages for about the same price per build, with no tree to hand on.
   They only read the remote cache: a label alone does not tell one from a self-hosted runner.
 - **A public repository** gets 4 cores and 16 GB for free, with public logs and artifacts.
-- **A self-hosted runner**: pass a JSON array of its labels in `runner` and raise `job-minutes`
-  (one stage then does the whole build); it only reads the remote cache. It builds in `\zw` on
-  its fixed drive with the most free space, which needs about 150 GB, unless the runner's
-  environment sets `ZELIUM_ROOT`.
 
 Each stage builds in `\zw` on the runner's fixed drive with the most free space: on
 `windows-2025`, `D:` with about 220 GB, while `C:` has about 25 GB left after setup. Only when no
@@ -385,4 +400,12 @@ python package.py
   does, and moving the submodule there. `bump.yml` runs it every day.
 - `tools/patch_check.py --cache DIR`: every patch and the string rewrites on Linux, without a
   Windows machine. Run it after changing a patch here or in zelium.
-- `tools/gen_build_steps.py [--stages N]`: rewrite `build-steps.yml` after changing it.
+- `tools/gen_build_steps.py [--stages N]`: rewrite `build-steps.yml` after changing it. It pins
+  each action to the commit `main.yml` pins it to.
+- Every action the workflows use is pinned to a commit, with its version in a comment, and
+  Dependabot proposes new ones every week (`.github/dependabot.yml`); run
+  `tools/gen_build_steps.py` on its pull request, since `lint.yml` checks that `build-steps.yml`
+  is up to date.
+- The Python packages CI installs are pinned with their hashes in each action's
+  `requirements*.txt`, made from the `.in` file beside it with `uv pip compile` (the command is at
+  the top of each file) for Python 3.12 on Windows. pip installs nothing else.

@@ -222,7 +222,7 @@ runs:
       id: download
       if: inputs.restore == 'true'
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
         name: zelium-tree-${{ inputs.arch }}
         path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
@@ -234,7 +234,7 @@ runs:
 
     - name: Download the tree again
       if: inputs.restore == 'true' && steps.download.outcome == 'failure'
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
         name: zelium-tree-${{ inputs.arch }}
         path: ${{ env.ZELIUM_ROOT }}\helium-windows\build
@@ -263,7 +263,7 @@ runs:
     # remote-cache.ps1 and zelium_windows/remote_cache.py.
     - name: Download the cache proxy
       if: inputs.cache != 'off'
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
         name: reapi-trust-proxy
         path: ${{ runner.temp }}\zelium-cache\bin
@@ -493,7 +493,7 @@ runs:
       id: thinlto-upload
       if: steps.cache-stop.outcome == 'success' && steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != ''
       continue-on-error: true
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-thinlto-${{ inputs.arch }}
         path: ${{ runner.temp }}\zelium-thinlto\thinlto-${{ inputs.arch }}.tar.zst
@@ -509,7 +509,7 @@ runs:
       id: manifest
       if: steps.cache-stop.outputs.manifest-ready == 'true' && steps.build.outcome == 'success'
       continue-on-error: true
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-cache-manifest-${{ inputs.arch }}
         path: ${{ runner.temp }}\zelium-cache\ac.new.zst
@@ -570,7 +570,7 @@ runs:
       id: upload
       if: steps.pack.outcome == 'success'
       continue-on-error: true
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-tree-${{ inputs.arch }}
         path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\tree.zip
@@ -585,7 +585,7 @@ runs:
     - name: Upload the tree again
       id: upload-retry
       if: steps.upload.outcome == 'failure'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: zelium-tree-${{ inputs.arch }}
         path: ${{ env.ZELIUM_ROOT }}\helium-windows\build\tree.zip

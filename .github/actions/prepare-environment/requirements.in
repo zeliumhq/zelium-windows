@@ -1,0 +1,5 @@
+# What build.py and package.py import on the runner. requirements.txt pins these and everything
+# they need, with the hash of every file, for CPython 3.12 on Windows (x64 and arm64 resolve to
+# the same set); the command at its top writes it again.
+requests
+Pillow

@@ -13,7 +13,7 @@ jobs:
     name: Workflows and scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
@@ -60,39 +60,27 @@ jobs:
           done
           ./actionlint -color
 
+  # zeliumhq/zelium is public: no secret.
   patches:
     name: Patches against zelium main
     runs-on: ubuntu-latest
     steps:
-      - name: Check for the zelium token
-        id: token
-        env:
-          HAS_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN != '' }}
-        run: |
-          echo "present=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
-          [ "$HAS_TOKEN" = true ] || echo "::warning::ZELIUM_REPO_TOKEN is not set; skipping"
-
-      - uses: actions/checkout@v4
-        if: steps.token.outputs.present == 'true'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
 
       - name: Check out zelium
-        if: steps.token.outputs.present == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: zeliumhq/zelium
-          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
           path: zelium
           persist-credentials: false
 
       - name: Check that helium-windows pins zelium's Helium
-        if: steps.token.outputs.present == 'true'
         run: python3 tools/align.py check --zelium zelium
 
       - name: Apply all patches to the Windows sources
-        if: steps.token.outputs.present == 'true'
         env:
           ZELIUM_DIR: zelium
         run: python3 tools/patch_check.py

@@ -17,17 +17,13 @@ on:
         required: true
         type: string
       runs-on:
-        description: JSON for runs-on, a label string or an array of labels
+        description: The label of the GitHub-hosted runner the Windows jobs run on
         required: true
         type: string
-      job-minutes:
-        description: timeout-minutes of each job (360 at most on GitHub-hosted runners)
-        required: true
-        type: number
       cache:
         description: >-
           zelium's remote cache: off, read, or write (only main's builds of a zelium commit on
-          zelium's main, on a runner of HOSTED_RUNNERS; main.yml's cache job decides)
+          zelium's main, on one of GitHub's standard Windows images; main.yml's cache job decides)
         required: false
         default: 'off'
         type: string
@@ -74,6 +70,35 @@ on:
         required: false
         default: ''
         type: string
+    # main.yml passes the cache's only to a build that uses it, and the signing ones only to a
+    # release from main.
+    secrets:
+      ZELIUM_CACHE_ENDPOINT:
+        required: false
+      ZELIUM_CACHE_CA_CERT:
+        required: false
+      ZELIUM_CACHE_CLIENT_CERT:
+        required: false
+      ZELIUM_CACHE_CLIENT_KEY:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_CLIENT_SECRET:
+        required: false
+      AZURE_SIGNING_ENDPOINT:
+        required: false
+      AZURE_SIGNING_ACCOUNT:
+        required: false
+      AZURE_SIGNING_CERTIFICATE_NAME:
+        required: false
+      WINDOWS_PFX_BASE64:
+        required: false
+      WINDOWS_PFX_PASSWORD:
+        required: false
+      EVS_PASSWD:
+        required: false
 
 permissions:
   contents: read
@@ -85,8 +110,8 @@ env:
 jobs:
   stage-1:
     name: Stage 1
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -100,27 +125,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: false
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -147,14 +171,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-1:
     name: Sign the cache of stage 1
     needs: stage-1
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-1.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -163,11 +186,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -186,7 +209,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -236,8 +259,8 @@ jobs:
       needs.stage-1.outputs.finished == 'false' &&
       (needs.cache-1.result != 'failure' ||
       needs.stage-1.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -251,27 +274,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-1.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -298,14 +320,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-2:
     name: Sign the cache of stage 2
     needs: stage-2
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-2.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -314,11 +335,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -337,7 +358,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -387,8 +408,8 @@ jobs:
       needs.stage-2.outputs.finished == 'false' &&
       (needs.cache-2.result != 'failure' ||
       needs.stage-2.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -402,27 +423,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-2.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -449,14 +469,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-3:
     name: Sign the cache of stage 3
     needs: stage-3
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-3.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -465,11 +484,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -488,7 +507,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -538,8 +557,8 @@ jobs:
       needs.stage-3.outputs.finished == 'false' &&
       (needs.cache-3.result != 'failure' ||
       needs.stage-3.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -553,27 +572,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-3.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -600,14 +618,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-4:
     name: Sign the cache of stage 4
     needs: stage-4
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-4.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -616,11 +633,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -639,7 +656,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -689,8 +706,8 @@ jobs:
       needs.stage-4.outputs.finished == 'false' &&
       (needs.cache-4.result != 'failure' ||
       needs.stage-4.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -704,27 +721,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-4.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -751,14 +767,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-5:
     name: Sign the cache of stage 5
     needs: stage-5
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-5.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -767,11 +782,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -790,7 +805,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -840,8 +855,8 @@ jobs:
       needs.stage-5.outputs.finished == 'false' &&
       (needs.cache-5.result != 'failure' ||
       needs.stage-5.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -855,27 +870,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-5.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -902,14 +916,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-6:
     name: Sign the cache of stage 6
     needs: stage-6
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-6.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -918,11 +931,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -941,7 +954,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -991,8 +1004,8 @@ jobs:
       needs.stage-6.outputs.finished == 'false' &&
       (needs.cache-6.result != 'failure' ||
       needs.stage-6.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1006,27 +1019,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-6.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1053,14 +1065,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-7:
     name: Sign the cache of stage 7
     needs: stage-7
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-7.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1069,11 +1080,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1092,7 +1103,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -1142,8 +1153,8 @@ jobs:
       needs.stage-7.outputs.finished == 'false' &&
       (needs.cache-7.result != 'failure' ||
       needs.stage-7.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1157,27 +1168,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-7.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1204,14 +1214,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-8:
     name: Sign the cache of stage 8
     needs: stage-8
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-8.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1220,11 +1229,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1243,7 +1252,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -1293,8 +1302,8 @@ jobs:
       needs.stage-8.outputs.finished == 'false' &&
       (needs.cache-8.result != 'failure' ||
       needs.stage-8.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1308,27 +1317,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-8.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1355,14 +1363,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-9:
     name: Sign the cache of stage 9
     needs: stage-9
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-9.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1371,11 +1378,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1394,7 +1401,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -1444,8 +1451,8 @@ jobs:
       needs.stage-9.outputs.finished == 'false' &&
       (needs.cache-9.result != 'failure' ||
       needs.stage-9.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1459,27 +1466,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-9.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1506,14 +1512,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-10:
     name: Sign the cache of stage 10
     needs: stage-10
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-10.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1522,11 +1527,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1545,7 +1550,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -1595,8 +1600,8 @@ jobs:
       needs.stage-10.outputs.finished == 'false' &&
       (needs.cache-10.result != 'failure' ||
       needs.stage-10.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1610,27 +1615,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-10.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1657,14 +1661,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-11:
     name: Sign the cache of stage 11
     needs: stage-11
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-11.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1673,11 +1676,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1696,7 +1699,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -1746,8 +1749,8 @@ jobs:
       needs.stage-11.outputs.finished == 'false' &&
       (needs.cache-11.result != 'failure' ||
       needs.stage-11.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1761,27 +1764,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-11.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1808,14 +1810,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-12:
     name: Sign the cache of stage 12
     needs: stage-12
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-12.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1824,11 +1825,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1847,7 +1848,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -1897,8 +1898,8 @@ jobs:
       needs.stage-12.outputs.finished == 'false' &&
       (needs.cache-12.result != 'failure' ||
       needs.stage-12.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -1912,27 +1913,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-12.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -1959,14 +1959,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-13:
     name: Sign the cache of stage 13
     needs: stage-13
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-13.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1975,11 +1974,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -1998,7 +1997,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2048,8 +2047,8 @@ jobs:
       needs.stage-13.outputs.finished == 'false' &&
       (needs.cache-13.result != 'failure' ||
       needs.stage-13.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2063,27 +2062,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-13.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -2110,14 +2108,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-14:
     name: Sign the cache of stage 14
     needs: stage-14
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-14.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2126,11 +2123,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -2149,7 +2146,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2199,8 +2196,8 @@ jobs:
       needs.stage-14.outputs.finished == 'false' &&
       (needs.cache-14.result != 'failure' ||
       needs.stage-14.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2214,27 +2211,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-14.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -2261,14 +2257,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-15:
     name: Sign the cache of stage 15
     needs: stage-15
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-15.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2277,11 +2272,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -2300,7 +2295,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2350,8 +2345,8 @@ jobs:
       needs.stage-15.outputs.finished == 'false' &&
       (needs.cache-15.result != 'failure' ||
       needs.stage-15.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2365,27 +2360,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-15.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -2412,14 +2406,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-16:
     name: Sign the cache of stage 16
     needs: stage-16
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-16.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2428,11 +2421,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -2451,7 +2444,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2501,8 +2494,8 @@ jobs:
       needs.stage-16.outputs.finished == 'false' &&
       (needs.cache-16.result != 'failure' ||
       needs.stage-16.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2516,27 +2509,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-16.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -2563,14 +2555,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-17:
     name: Sign the cache of stage 17
     needs: stage-17
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-17.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2579,11 +2570,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -2602,7 +2593,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2652,8 +2643,8 @@ jobs:
       needs.stage-17.outputs.finished == 'false' &&
       (needs.cache-17.result != 'failure' ||
       needs.stage-17.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2667,27 +2658,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-17.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -2714,14 +2704,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-18:
     name: Sign the cache of stage 18
     needs: stage-18
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-18.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2730,11 +2719,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -2753,7 +2742,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2803,8 +2792,8 @@ jobs:
       needs.stage-18.outputs.finished == 'false' &&
       (needs.cache-18.result != 'failure' ||
       needs.stage-18.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2818,27 +2807,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-18.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -2865,14 +2853,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-19:
     name: Sign the cache of stage 19
     needs: stage-19
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-19.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2881,11 +2868,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -2904,7 +2891,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -2954,8 +2941,8 @@ jobs:
       needs.stage-19.outputs.finished == 'false' &&
       (needs.cache-19.result != 'failure' ||
       needs.stage-19.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -2969,27 +2956,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-19.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -3016,14 +3002,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-20:
     name: Sign the cache of stage 20
     needs: stage-20
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-20.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -3032,11 +3017,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -3055,7 +3040,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -3105,8 +3090,8 @@ jobs:
       needs.stage-20.outputs.finished == 'false' &&
       (needs.cache-20.result != 'failure' ||
       needs.stage-20.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -3120,27 +3105,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-20.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -3167,14 +3151,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-21:
     name: Sign the cache of stage 21
     needs: stage-21
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-21.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -3183,11 +3166,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -3206,7 +3189,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -3256,8 +3239,8 @@ jobs:
       needs.stage-21.outputs.finished == 'false' &&
       (needs.cache-21.result != 'failure' ||
       needs.stage-21.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -3271,27 +3254,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-21.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -3318,14 +3300,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-22:
     name: Sign the cache of stage 22
     needs: stage-22
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-22.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -3334,11 +3315,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -3357,7 +3338,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -3407,8 +3388,8 @@ jobs:
       needs.stage-22.outputs.finished == 'false' &&
       (needs.cache-22.result != 'failure' ||
       needs.stage-22.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -3422,27 +3403,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-22.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -3469,14 +3449,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-23:
     name: Sign the cache of stage 23
     needs: stage-23
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-23.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -3485,11 +3464,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -3508,7 +3487,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -3558,8 +3537,8 @@ jobs:
       needs.stage-23.outputs.finished == 'false' &&
       (needs.cache-23.result != 'failure' ||
       needs.stage-23.outputs.tree-saved == 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       finished: ${{ steps.stage.outputs.finished }}
       packaged: ${{ steps.package.outputs.packaged }}
@@ -3573,27 +3552,26 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
           arch: ${{ inputs.arch }}
           profile: ${{ inputs.profile }}
           restore: ${{ needs.stage-23.outputs.tree-saved == 'true' }}
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -3620,14 +3598,13 @@ jobs:
           evs-passwd: ${{ inputs.release-build && !inputs.release-check && inputs.repro-slot == '' && github.ref == 'refs/heads/main' && secrets.EVS_PASSWD || '' }}
 
   # Runs none of the build's code. The attestation's signer is this workflow, build-steps.yml,
-  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Only
-  # for a stage on one of GitHub's own runners: a self-hosted one could upload anything.
+  # at refs/heads/main; the stage action verifies exactly that before it loads a manifest. Write
+  # mode is only ever main.yml's for a stage on one of GitHub's standard Windows images.
   cache-24:
     name: Sign the cache of stage 24
     needs: stage-24
     if: >-
       inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       needs.stage-24.outputs.manifest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -3636,11 +3613,11 @@ jobs:
       id-token: write  # the attestation's Sigstore certificate, from GitHub's OIDC token
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}
           path: manifest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reapi-trust-proxy
           path: proxy
@@ -3659,7 +3636,7 @@ jobs:
           printf '%s  %s\n' "$PROXY_SHA256" 'proxy/reapi-trust-proxy' | sha256sum -c -
           chmod +x proxy/reapi-trust-proxy
           proxy/reapi-trust-proxy inspect -in manifest/ac.new.zst -expected-slot "$SLOT"
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: manifest/ac.new.zst
       # After the attestation, so that a stage that finds the new manifest can verify it.
@@ -3708,21 +3685,20 @@ jobs:
     if: >-
       !cancelled() && !failure() &&
       contains(needs.*.outputs.finished, 'true') && !contains(needs.*.outputs.packaged, 'true')
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: ${{ inputs.job-minutes }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 360
     outputs:
       thinlto-verdict: ${{ steps.stage.outputs.thinlto-verdict }}
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
       - uses: ./.github/actions/stage
         id: stage
         with:
@@ -3730,13 +3706,13 @@ jobs:
           profile: ${{ inputs.profile }}
           restore: true
           save-tree: false
-          job-minutes: ${{ inputs.job-minutes }}
+          job-minutes: 360
           cache: ${{ inputs.cache == 'off' && 'off' || 'read' }}
           cache-proxy-sha256: ${{ inputs.proxy-sha256-windows }}
-          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          cache-endpoint: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+          cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+          cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+          cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
           cache-warm-key: ${{ inputs.warm-key }}
           thinlto-check: ${{ inputs.thinlto-check }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -3819,7 +3795,6 @@ jobs:
     needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8, stage-9, stage-10, stage-11, stage-12, stage-13, stage-14, stage-15, stage-16, stage-17, stage-18, stage-19, stage-20, stage-21, stage-22, stage-23, stage-24, package]
     if: >-
       !cancelled() && inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
-      contains(fromJSON('["windows-2025","windows-2022","windows-latest","windows-11-arm"]'), fromJSON(inputs.runs-on)) &&
       (contains(needs.*.outputs.thinlto, 'true') || contains(needs.*.outputs.thinlto-verdict, 'differ'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -3862,18 +3837,18 @@ jobs:
         if: env.VERDICT == 'differ'
         run: echo "::warning::The link with the restored ThinLTO cache gave other bytes than one without it; resetting $SLOT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.decide.outputs.action == 'publish'
         with:
           persist-credentials: false
           sparse-checkout: zelium_windows/thinlto.py
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.decide.outputs.action != 'none'
         with:
           name: reapi-trust-proxy
           path: proxy
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.decide.outputs.action == 'publish'
         with:
           name: zelium-thinlto-${{ inputs.arch }}
@@ -3900,7 +3875,7 @@ jobs:
             python3 zelium_windows/thinlto.py check thinlto.tar.zst "$SLOT"
           fi
 
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: steps.decide.outputs.action == 'publish'
         with:
           subject-path: thinlto.tar.zst

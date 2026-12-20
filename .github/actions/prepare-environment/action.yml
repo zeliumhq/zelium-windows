@@ -4,10 +4,7 @@ description: >-
   copy everything to \zw there (ZELIUM_ROOT).
 inputs:
   zelium-sha:
-    description: zeliumhq/zelium commit to build
-    required: true
-  zelium-token:
-    description: Token that can read zeliumhq/zelium (secret ZELIUM_REPO_TOKEN)
+    description: zeliumhq/zelium commit to build (a public repository, read without a token)
     required: true
 runs:
   using: composite
@@ -17,16 +14,16 @@ runs:
       run: '"ZELIUM_JOB_STARTED_AT=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
 
     - name: Check out zelium
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         repository: zeliumhq/zelium
         ref: ${{ inputs.zelium-sha }}
-        token: ${{ inputs.zelium-token }}
         path: zelium
         persist-credentials: false
 
+    # 3.12, which the hashes of requirements.txt and the package action's are for.
     - name: Set up Python 3.12
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
       with:
         python-version: '3.12'
 
@@ -76,7 +73,7 @@ runs:
     # the most free space: the same one in every stage, which matters because siso's state holds
     # absolute paths and a tree that moved rebuilds nearly everything (build.py warns when it has).
     # Only when no drive has the room are toolchains the build never uses removed from C:;
-    # that takes minutes, which every stage would pay. A self-hosted runner can set ZELIUM_ROOT.
+    # that takes minutes, which every stage would pay.
     - name: Choose the build drive
       shell: pwsh
       run: |
@@ -95,43 +92,40 @@ runs:
         }
 
         Show-Drives 'Fixed drives:'
-        $root = $env:ZELIUM_ROOT
-        if (-not $root) {
-          $best = Get-Drives | Select-Object -First 1
-          if ($best.FreeSpace / 1GB -lt $needGB -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
-            Write-Host "No drive has $needGB GB free; removing toolchains the build does not use from C:"
-            # Never Visual Studio, the Windows SDK, Git, PowerShell, 7-Zip, Chocolatey, .NET (the
-            # Azure signing client) or the tool cache's Python (setup-python's). The tree brings
-            # its own clang, Rust, Node and Git.
-            $unused = @(
-              'C:\Android'
-              'C:\ghcup'
-              'C:\msys64'
-              'C:\Miniconda'
-              'C:\vcpkg'
-              "$env:ProgramFiles\LLVM"
-              "$env:ProgramFiles\PostgreSQL"
-              "$env:ProgramFiles\MySQL"
-              "$env:ProgramFiles\MongoDB"
-              "$env:ProgramFiles\Azure Cosmos DB Emulator"
-            )
-            $unused += @(Get-ChildItem C:\ -Directory -Filter 'rtools*' | ForEach-Object FullName)
-            if ($env:RUNNER_TOOL_CACHE) {
-              $unused += @(Get-ChildItem $env:RUNNER_TOOL_CACHE -Directory -ErrorAction SilentlyContinue |
-                  Where-Object Name -ne 'Python' | ForEach-Object FullName)
-            }
-            $started = Get-Date
-            # rd is much faster than Remove-Item on trees of this size.
-            $unused | Where-Object { Test-Path $_ } | ForEach-Object -ThrottleLimit 8 -Parallel {
-              cmd /c rd /s /q $_ 2>$null
-              Write-Host "Removed $_"
-            }
-            Write-Host "Cleanup took $([math]::Round(((Get-Date) - $started).TotalMinutes, 1)) minutes"
-            Show-Drives 'Fixed drives after the cleanup:'
-            $best = Get-Drives | Select-Object -First 1
+        $best = Get-Drives | Select-Object -First 1
+        if ($best.FreeSpace / 1GB -lt $needGB -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+          Write-Host "No drive has $needGB GB free; removing toolchains the build does not use from C:"
+          # Never Visual Studio, the Windows SDK, Git, PowerShell, 7-Zip, Chocolatey, .NET (the
+          # Azure signing client) or the tool cache's Python (setup-python's). The tree brings
+          # its own clang, Rust, Node and Git.
+          $unused = @(
+            'C:\Android'
+            'C:\ghcup'
+            'C:\msys64'
+            'C:\Miniconda'
+            'C:\vcpkg'
+            "$env:ProgramFiles\LLVM"
+            "$env:ProgramFiles\PostgreSQL"
+            "$env:ProgramFiles\MySQL"
+            "$env:ProgramFiles\MongoDB"
+            "$env:ProgramFiles\Azure Cosmos DB Emulator"
+          )
+          $unused += @(Get-ChildItem C:\ -Directory -Filter 'rtools*' | ForEach-Object FullName)
+          if ($env:RUNNER_TOOL_CACHE) {
+            $unused += @(Get-ChildItem $env:RUNNER_TOOL_CACHE -Directory -ErrorAction SilentlyContinue |
+                Where-Object Name -ne 'Python' | ForEach-Object FullName)
           }
-          $root = "$($best.DeviceID)\zw"
+          $started = Get-Date
+          # rd is much faster than Remove-Item on trees of this size.
+          $unused | Where-Object { Test-Path $_ } | ForEach-Object -ThrottleLimit 8 -Parallel {
+            cmd /c rd /s /q $_ 2>$null
+            Write-Host "Removed $_"
+          }
+          Write-Host "Cleanup took $([math]::Round(((Get-Date) - $started).TotalMinutes, 1)) minutes"
+          Show-Drives 'Fixed drives after the cleanup:'
+          $best = Get-Drives | Select-Object -First 1
         }
+        $root = "$($best.DeviceID)\zw"
 
         $drive = Split-Path -Qualifier $root
         $freeGB = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID = '$drive'").FreeSpace / 1GB
@@ -157,10 +151,13 @@ runs:
         "ZELIUM_REVISION=$env:ZELIUM_SHA" >> $env:GITHUB_ENV
         exit 0
 
+    # Pinned with the hashes of their files, as the package action's (the job that packages signs),
+    # and wheels only: installing runs none of their code.
     - name: Install Python packages
       shell: pwsh
       run: |
         . (Join-Path $env:GITHUB_ACTION_PATH '..\retry.ps1')
+        $requirements = Join-Path $env:GITHUB_ACTION_PATH 'requirements.txt'
         Invoke-WithRetry 'Installing Python packages' {
-          python -m pip install --disable-pip-version-check requests Pillow
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r $requirements
         }

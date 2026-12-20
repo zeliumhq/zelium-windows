@@ -1,0 +1,15 @@
+# The actions the workflows and the composite actions use are pinned to commits; this proposes
+# new ones once a week. build-steps.yml takes its pins from main.yml (tools/gen_build_steps.py),
+# which the same pull request updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - '*'
