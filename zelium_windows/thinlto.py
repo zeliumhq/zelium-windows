@@ -31,8 +31,8 @@ stage used is kept in the tree, in zelium-thinlto-state.json.
   note OUT_DIR                        after a stage that did not finish: records what it used
   pack OUT_DIR ARCHIVE SLOT           after the stage that finished: archives what the build used
   check ARCHIVE SLOT                  checks an archive's format and slot (the job that attests it)
-  aside OUT_DIR CHECK_DIR             the check (the package job, when main.yml's plan asks): moves
-                                      the cache and the chrome.dll linked with it to CHECK_DIR, so
+  aside OUT_DIR CHECK_DIR             move the cache and the chrome.dll linked with it to
+                                      CHECK_DIR before the comparison, so
                                       that build.py links chrome.dll again with an empty cache
   verdict CHECK_DIR OUT_DIR           then compares the two chrome.dll, and every entry the cold
                                       link wrote with the one of the same key that the build used;

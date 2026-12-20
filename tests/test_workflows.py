@@ -518,8 +518,9 @@ class ThinltoStepsTest(unittest.TestCase):
         self.order = list(self.steps)
 
     def test_order(self):
-        names = ('Start the cache proxy', 'Build', 'Check the ThinLTO cache', 'Stop the cache proxy',
-                 'Note the ThinLTO cache', 'Pack the ThinLTO cache', 'Upload the ThinLTO cache',
+        names = ('Start the cache proxy', 'Build', 'Pack the ThinLTO cache',
+                 'Check the ThinLTO cache', 'Stop the cache proxy', 'Note the ThinLTO cache',
+                 'Upload the ThinLTO cache',
                  'Pack the tree')
         self.assertEqual([self.order.index(name) for name in names],
                          sorted(self.order.index(name) for name in names))
@@ -529,7 +530,9 @@ class ThinltoStepsTest(unittest.TestCase):
         self.assertIn("steps.cache-start.outputs.mode == 'write'", condition)
         self.assertIn("steps.build.outputs.finished == 'true'", condition)
         # Not after the proxy saw a blob that did not match its digest.
-        self.assertIn("steps.cache-stop.outcome == 'success'", condition)
+        upload = TreeHandoffTest.condition(self.steps['Upload the ThinLTO cache'])
+        self.assertIn("steps.cache-stop.outcome == 'success'", upload)
+        self.assertIn("steps.thinlto.outcome == 'success'", upload)
         for name in ('Note the ThinLTO cache', 'Pack the ThinLTO cache', 'Upload the ThinLTO cache',
                      'Check the ThinLTO cache'):
             with self.subTest(step=name):
@@ -547,9 +550,10 @@ class ThinltoStepsTest(unittest.TestCase):
         self.assertIn('Get-CacheSigner $BuildSigner', fetch)
         self.assertIn('-max-size $ThinltoMaxSize', fetch)
 
-    def test_only_the_package_job_relinks_for_comparison(self):
+    def test_only_the_job_that_packages_relinks_for_comparison(self):
         condition = TreeHandoffTest.condition(self.steps['Check the ThinLTO cache'])
-        self.assertIn("inputs.save-tree == 'false' &&", condition)
+        self.assertIn("(inputs.save-tree == 'false' || steps.build.outputs.package-here == 'true') &&",
+                      condition)
         self.assertIn("inputs.thinlto-check == 'true'", condition)
         self.assertIn("steps.build.outputs.finished == 'true'", condition)
         workflow = jobs(BUILD_STEPS_YML.read_text().split('\njobs:\n', 1)[1])
@@ -563,12 +567,47 @@ class ThinltoStepsTest(unittest.TestCase):
                 self.assertEqual('save-tree: false' in job, name == 'package')
 
     def test_a_checked_build_is_packaged_after_the_check(self):
-        build = self.steps['Build']
-        self.assertIn('$packageHere = $finished -and -not $checkThere', build)
+        workflow = jobs(BUILD_STEPS_YML.read_text().split('\njobs:\n', 1)[1])
+        for name, job in workflow.items():
+            if not name.startswith('stage-'):
+                continue
+            with self.subTest(stage=name):
+                self.assertIn('thinlto-verdict: ${{ steps.stage.outputs.thinlto-verdict }}', job)
+                self.assertIn("steps.stage.outputs.package-here == 'true' && "
+                              "steps.stage.outputs.thinlto-check == 'true'", job)
+                self.assertLess(job.index("inputs.release-build && steps.stage.outputs.thinlto-verdict != 'identical'"),
+                                job.index('uses: ./.github/actions/package'))
+        self.assertIn("join(needs.*.outputs.thinlto-verdict, '')", workflow['thinlto'])
+        self.assertIn("contains(needs.*.outputs.thinlto-verdict, 'differ')", workflow['thinlto'])
         check = self.steps['Check the ThinLTO cache']
         self.assertLess(check.index('thinlto.py aside'), check.index('python build.py'))
         self.assertLess(check.index('python build.py'), check.index('thinlto.py verdict'))
         self.assertIn('thinlto.py put-back', check)
+
+    @unittest.skipUnless(shutil.which('pwsh'), 'no pwsh')
+    def test_time_for_comparison_and_packaging(self):
+        build = self.steps['Build']
+        decision = build[build.index('$reserveMinutes ='):build.index('"finished=')]
+        script = """
+        $jobSeconds = 360 * 60
+        $env:ZELIUM_PACKAGE_HERE = 'true'
+        function Decide($minutes, $checkRequired, $finished) {
+            $elapsed = $minutes * 60
+        """ + decision + """
+            $packageHere
+        }
+        Decide 116 $true $true
+        Decide 150 $true $true
+        Decide 150 $false $true
+        Decide 285 $false $true
+        Decide 116 $true $false
+        $env:ZELIUM_PACKAGE_HERE = 'false'
+        Decide 116 $true $true
+        """
+        result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', script],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.splitlines(),
+                         ['True', 'False', 'True', 'False', 'False', 'False'])
 
 
 class ThinltoJobTest(unittest.TestCase):

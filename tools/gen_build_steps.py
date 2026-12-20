@@ -21,8 +21,7 @@ self-hosted runner can upload any manifest it likes.
 
 The linker's ThinLTO cache (README.md, "ThinLTO cache") goes the same way: the stage that finishes
 an official x64 build packs the entries the build used, and the thinlto job, at the end, checks,
-signs and publishes them; or, when the package job's check of the cache found that it changed the
-output, resets the slot.
+signs and publishes them. A comparison that finds different output resets the slot.
 
     tools/gen_build_steps.py [--stages N] [--check]
 
@@ -206,6 +205,7 @@ def stage_job(number):
         '      thinlto-sha256: ${{ steps.stage.outputs.thinlto-sha256 }}',
         '      thinlto-base: ${{ steps.stage.outputs.thinlto-base }}',
         '      thinlto-check: ${{ steps.stage.outputs.thinlto-check }}',
+        '      thinlto-verdict: ${{ steps.stage.outputs.thinlto-verdict }}',
         '    steps:',
     ]
     restore = ('false' if first else
@@ -221,6 +221,14 @@ def stage_job(number):
           job-minutes: ${{{{ inputs.job-minutes }}}}
 '''
     text += STAGE_CACHE.format(cache='${{ inputs.cache }}')
+    text += """\
+      - name: Require a successful comparison before packaging a checked release here
+        if: >-
+          steps.stage.outputs.package-here == 'true' && steps.stage.outputs.thinlto-check == 'true' &&
+          (steps.stage.outputs.finished != 'true' || !steps.stage.outputs.thinlto-verdict ||
+           (inputs.release-build && steps.stage.outputs.thinlto-verdict != 'identical'))
+        run: throw 'The build did not pass the ThinLTO comparison'
+"""
     return text + PACKAGE.format(
         condition="\n        if: steps.stage.outputs.package-here == 'true'")
 
@@ -350,7 +358,7 @@ CACHE_SECRETS = '''\
 
 def thinlto_job(stages):
     """Checks, signs and publishes the ThinLTO cache the finishing stage packed, or resets the slot
-    when the package job's check found that the cache changed the output"""
+    when the comparison found that the cache changed the output"""
     hosted = json.dumps(list(HOSTED_RUNNERS), separators=(',', ':'))
     needs = ', '.join(f'stage-{n}' for n in range(1, stages + 1))
     text = f'''\
@@ -364,7 +372,7 @@ def thinlto_job(stages):
     if: >-
       !cancelled() && inputs.cache == 'write' && github.ref == 'refs/heads/main' &&
       contains(fromJSON('{hosted}'), fromJSON(inputs.runs-on)) &&
-      (contains(needs.*.outputs.thinlto, 'true') || needs.package.outputs.thinlto-verdict == 'differ')
+      (contains(needs.*.outputs.thinlto, 'true') || contains(needs.*.outputs.thinlto-verdict, 'differ'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -376,7 +384,7 @@ def thinlto_job(stages):
       ARCHIVE_SHA256: ${{{{ join(needs.*.outputs.thinlto-sha256, '') }}}}
       BASE: ${{{{ join(needs.*.outputs.thinlto-base, '') }}}}
       CHECKED: ${{{{ join(needs.*.outputs.thinlto-check, '') }}}}
-      VERDICT: ${{{{ needs.package.outputs.thinlto-verdict }}}}
+      VERDICT: ${{{{ join(needs.*.outputs.thinlto-verdict, '') }}}}
     steps:
       # Only fresh links and checked incremental links may replace the last known good cache.
       - name: Decide what to publish

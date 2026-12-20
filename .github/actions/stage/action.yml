@@ -48,9 +48,8 @@ inputs:
     default: ''
   thinlto-check:
     description: >-
-      'true' when main.yml's plan wants the linker's ThinLTO cache checked (README.md, "ThinLTO
-      cache"): a stage that finishes a build linked with a restored cache leaves packaging to the
-      package job, which links chrome.dll again without the cache and compares
+      'true' to compare a restored ThinLTO link with a fresh one before packaging,
+      in the finishing stage if time permits or in the package job.
     default: 'false'
   repro-slot:
     description: >-
@@ -61,8 +60,8 @@ inputs:
 outputs:
   finished:
     description: The build is complete
-    # A ThinLTO cache check that could not put the build back leaves it incomplete.
-    value: ${{ steps.thinlto-check.outputs.broken == 'true' && 'false' || steps.build.outputs.finished }}
+    # A failed comparison script can leave the binary and the tree out of sync.
+    value: ${{ steps.thinlto-check.outcome == 'failure' && 'false' || steps.build.outputs.finished }}
   package-here:
     description: The build finished early enough to package in this job
     value: ${{ steps.build.outputs.package-here }}
@@ -85,11 +84,11 @@ outputs:
     description: The SHA-256 of the archive the build restored and linked with, else 'cold'
     value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.base || '' }}
   thinlto-check:
-    description: "'true' when this stage left the check of that archive to the package job"
+    description: "'true' when this stage used an archive selected for comparison"
     value: ${{ steps.build.outputs.thinlto-check || '' }}
   thinlto-verdict:
     description: >-
-      The package job's check: identical, differ, or incomplete (the link without the cache did
+      The comparison in the job that packages: identical, differ, or incomplete (the link without the cache did
       not finish); empty when it did not check
     value: ${{ steps.thinlto-check.outputs.result }}
 runs:
@@ -356,38 +355,54 @@ runs:
 
         $finished = $code -eq 0
         $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $started
-        # A build that linked with a restored ThinLTO cache, which main.yml's plan wants checked,
-        # is packaged by the package job, after the check there (see Check the ThinLTO cache).
         $base = Join-Path $env:ZELIUM_ROOT 'helium-windows\build\src\out\Default\zelium-thinlto-base'
         $restored = $env:ZELIUM_THINLTO_SLOT -and (Test-Path -LiteralPath $base -PathType Leaf) -and
           ((Get-Content -LiteralPath $base -TotalCount 1) -match '^restored [0-9a-f]{64}$')
         if ($restored) { 'thinlto-restored=true' >> $env:GITHUB_OUTPUT }
-        $checkThere = $finished -and $restored -and $env:ZELIUM_THINLTO_MARK -eq 'true' -and
+        $checkRequired = $finished -and $restored -and $env:ZELIUM_THINLTO_MARK -eq 'true' -and
           $env:ZELIUM_THINLTO_CHECK -eq 'true'
-        if ($checkThere) { 'thinlto-check=true' >> $env:GITHUB_OUTPUT }
-        # Packaging (signing, the installers, the upload) takes up to an hour on 2 cores.
-        $packageHere = $finished -and -not $checkThere -and $env:ZELIUM_PACKAGE_HERE -eq 'true' -and $elapsed -lt $jobSeconds - 75 * 60
+        if ($checkRequired) { 'thinlto-check=true' >> $env:GITHUB_OUTPUT }
+        # The comparison reserves the last 120 minutes for recovery and packaging.
+        # Give the fresh link at least 90 minutes before that deadline. Otherwise
+        # hand the original link and cache to Package on a fresh runner.
+        $reserveMinutes = if ($checkRequired) { 210 } else { 75 }
+        $packageHere = $finished -and $env:ZELIUM_PACKAGE_HERE -eq 'true' -and
+          $elapsed -lt $jobSeconds - $reserveMinutes * 60
         "finished=$("$finished".ToLower())" >> $env:GITHUB_OUTPUT
         "package-here=$("$packageHere".ToLower())" >> $env:GITHUB_OUTPUT
-        Write-Host "finished: $finished, package here: $packageHere, ThinLTO cache check in the package job: $checkThere, $([math]::Round($elapsed / 60)) minutes into the job"
+        Write-Host "finished: $finished, package here: $packageHere, ThinLTO cache check required: $checkRequired, $([math]::Round($elapsed / 60)) minutes into the job"
         # $LASTEXITCODE still holds build.py's 42, which the runner's closing `exit $LASTEXITCODE`
         # would turn into a failed step, skipping the packing below.
         exit 0
 
-    # The package job of a build that linked with a restored ThinLTO cache, when main.yml's plan
-    # wants it checked (README.md, "ThinLTO cache"): links chrome.dll once more with an empty cache
-    # (and whatever is built from it, the mini installer), and compares the binary and every
-    # cache entry the link without the cache wrote with the one of the same key that the build
-    # used. The packages are made from the second link, so the release is what a build without
-    # the cache gives either way; build-steps.yml's thinlto job publishes the archive only when
-    # nothing differs, and resets the slot when anything does. A link that does not finish in
-    # time puts the build back as it was.
-    # Only Package sets save-tree to false. Earlier stages must hand off the original
-    # chrome.dll and cache so the comparison covers the link that used the restored cache.
+    # Snapshot the entries the original link used before the comparison moves
+    # them aside. Upload only after the proxy has finished checking CAS reads.
+    - name: Pack the ThinLTO cache
+      id: thinlto
+      if: >-
+        steps.cache-start.outputs.mode == 'write' && inputs.arch == 'x64' &&
+        inputs.profile == 'official' && steps.build.outputs.finished == 'true' &&
+        (steps.build.outputs.thinlto-restored != 'true' || steps.build.outputs.thinlto-check == 'true')
+      continue-on-error: true
+      shell: pwsh
+      working-directory: ${{ env.ZELIUM_ROOT }}
+      env:
+        ARCH: ${{ inputs.arch }}
+        SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}.thinlto
+      run: |
+        $archive = Join-Path $env:RUNNER_TEMP "zelium-thinlto\thinlto-$env:ARCH.tar.zst"
+        python zelium_windows\thinlto.py pack helium-windows\build\src\out\Default $archive $env:SLOT
+        if ($LASTEXITCODE) { throw "Could not pack the ThinLTO cache: $LASTEXITCODE" }
+
+    # Only the job that packages runs the comparison. Link chrome.dll again with
+    # an empty cache and compare the binary and all newly written entries with
+    # the originals. A mismatch resets the cache slot and blocks releases.
+    # A timeout restores the original build and also blocks releases.
     - name: Check the ThinLTO cache
       id: thinlto-check
       if: >-
-        inputs.save-tree == 'false' && inputs.thinlto-check == 'true' &&
+        (inputs.save-tree == 'false' || steps.build.outputs.package-here == 'true') &&
+        inputs.thinlto-check == 'true' &&
         inputs.arch == 'x64' && inputs.profile == 'official' && steps.build.outputs.finished == 'true'
       continue-on-error: true
       shell: pwsh
@@ -397,7 +412,7 @@ runs:
         ZELIUM_PROFILE: ${{ inputs.profile }}
         ZELIUM_JOB_MINUTES: ${{ inputs.job-minutes }}
         SISO_REAPI_ADDRESS: ${{ steps.cache-start.outputs.address }}
-        ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode }}
+        ZELIUM_REMOTE_CACHE: ${{ steps.cache-start.outputs.mode && 'read' || '' }}
       run: |
         $out = Join-Path $env:ZELIUM_ROOT 'helium-windows\build\src\out\Default'
         $jobSeconds = [long]$env:ZELIUM_JOB_MINUTES * 60
@@ -428,10 +443,10 @@ runs:
           Write-Host "::warning title=ThinLTO cache::The link without the cache did not finish ($code after $minutes minutes); the cache is not checked, and not published"
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "ThinLTO cache check: **incomplete** (build.py exited with $code after $minutes minutes)`n"
           python zelium_windows\thinlto.py put-back $check $out
-          if ($LASTEXITCODE) { 'broken=true' >> $env:GITHUB_OUTPUT; throw 'Could not put the build back' }
+          if ($LASTEXITCODE) { throw 'Could not put the build back' }
           $env:ZELIUM_STAGE_SECONDS = $jobSeconds - 60 * 60
           python build.py --ci $started --profile $env:ZELIUM_PROFILE
-          if ($LASTEXITCODE) { 'broken=true' >> $env:GITHUB_OUTPUT; throw "Could not build again after the check: $LASTEXITCODE" }
+          if ($LASTEXITCODE) { throw "Could not build again after the check: $LASTEXITCODE" }
           exit 0
         }
         $verdict = @(python zelium_windows\thinlto.py verdict $check $out)
@@ -473,29 +488,10 @@ runs:
       working-directory: ${{ env.ZELIUM_ROOT }}
       run: python zelium_windows\thinlto.py note helium-windows\build\src\out\Default
 
-    # Not after a stage whose proxy saw a blob that did not match its digest (Stop the cache proxy
-    # failed): nothing of that build is published.
-    - name: Pack the ThinLTO cache
-      id: thinlto
-      if: >-
-        steps.cache-start.outputs.mode == 'write' && inputs.arch == 'x64' &&
-        inputs.profile == 'official' && steps.build.outputs.finished == 'true' &&
-        steps.cache-stop.outcome == 'success' &&
-        (steps.build.outputs.thinlto-restored != 'true' || steps.build.outputs.thinlto-check == 'true')
-      continue-on-error: true
-      shell: pwsh
-      working-directory: ${{ env.ZELIUM_ROOT }}
-      env:
-        ARCH: ${{ inputs.arch }}
-        SLOT: win-${{ inputs.arch }}-${{ inputs.profile }}.thinlto
-      run: |
-        $archive = Join-Path $env:RUNNER_TEMP "zelium-thinlto\thinlto-$env:ARCH.tar.zst"
-        python zelium_windows\thinlto.py pack helium-windows\build\src\out\Default $archive $env:SLOT
-        if ($LASTEXITCODE) { throw "Could not pack the ThinLTO cache: $LASTEXITCODE" }
-
+    # A rejected CAS blob prevents upload even if packing succeeded.
     - name: Upload the ThinLTO cache
       id: thinlto-upload
-      if: steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != ''
+      if: steps.cache-stop.outcome == 'success' && steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != ''
       continue-on-error: true
       uses: actions/upload-artifact@v4
       with:

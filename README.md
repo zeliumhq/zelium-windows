@@ -228,11 +228,12 @@ that cache from one build to the next (`zelium_windows/thinlto.py`):
 Chromium warns that the cache can make builds non-deterministic (`build/config/compiler/BUILD.gn`,
 crbug.com/1486045), so it is checked. `main.yml`'s `Plan the ThinLTO cache check` asks for a check
 until three checks in a row have passed, and again once the newest is a week old (`thinlto-check`:
-`auto`, `always` or `never`). A build that linked with a restored cache then leaves packaging to the
-package job, which sets the cache and `chrome.dll` aside, links `chrome.dll` again with an empty
-cache (and rebuilds the mini installer from it), and compares the binary and every entry the cold
-link wrote with the one of the same key. The packages come from that second link, so a release is
-what a build without the cache gives either way. When anything differs, the `thinlto` job replaces
+`auto`, `always` or `never`). When a restored link needs checking, the finishing stage runs the
+comparison and packages on the same runner if more than 210 minutes remain. With less time, it
+hands the original tree to the package job. The job that packages sets the cache and `chrome.dll`
+aside, links `chrome.dll` with an empty cache, rebuilds the mini installer and compares the binary
+and every entry the cold link wrote with the one of the same key. The packages use that second link.
+When anything differs, the `thinlto` job replaces
 the slot with a reset marker, and the next builds link cold until one publishes a new cache; the
 steps `ThinLTO cache check passed` and `ThinLTO cache check found differences` are what the plan
 counts.
