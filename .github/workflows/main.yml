@@ -500,7 +500,8 @@ jobs:
     with:
       arch: ${{ matrix.arch }}
 
-  # Exercise provenance on the actual unsigned packages without release credentials.
+  # Both release modes use this job to attest and verify
+  # the packages. Only the later publish job can write releases.
   check_packages:
     name: Verify release package provenance
     needs: [prepare, build, smoke]
@@ -508,9 +509,11 @@ jobs:
     # three direct dependencies to have succeeded, including the smoke test.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success'
-      && needs.smoke.result == 'success' && inputs.release-check && !inputs.do-release
+      && needs.smoke.result == 'success' && (inputs.release-check || inputs.do-release)
       && !inputs.repro && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    outputs:
+      checksums-sha256: ${{ steps.validate.outputs.digest }}
     permissions:
       contents: read
       id-token: write
@@ -521,24 +524,36 @@ jobs:
           pattern: zelium-windows-*
           path: dist
           merge-multiple: true
-      - name: Require both installers and the portable archive for each architecture
+      - name: Validate the packages and checksums for every requested architecture
+        id: validate
         env:
           ARCH: ${{ inputs.arch }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           case "$ARCH" in
             both) arches=(x64 arm64) ;;
             x64|arm64) arches=("$ARCH") ;;
             *) exit 1 ;;
           esac
-          shopt -s nullglob
-          packages=(dist/*.exe dist/*.zip)
-          test "${#packages[@]}" -eq "$((3 * ${#arches[@]}))"
+          cd dist
+          export LC_ALL=C
+          shopt -s nullglob dotglob
+          files=(*)
+          test "${#files[@]}" -eq "$((4 * ${#arches[@]}))"
           for arch in "${arches[@]}"; do
+            packages=()
             for suffix in installer.exe mini-installer.exe windows.zip; do
-              files=(dist/*_"$arch"-"$suffix")
-              test "${#files[@]}" -eq 1 && test -s "${files[0]}" && test ! -L "${files[0]}" || exit 1
+              file="zelium_${TAG}_${arch}-$suffix"
+              test -f "$file" && test -s "$file" && test ! -L "$file" || exit 1
+              packages+=("$file")
             done
+            sums="SHA256SUMS-$arch.txt"
+            test -f "$sums" && test ! -L "$sums" || exit 1
+            sha256sum -- "${packages[@]}" > ../expected
+            tr -d '\r' < "$sums" | cmp ../expected -
           done
+          sha256sum -- *.exe *.zip > ../SHA256SUMS.txt
+          echo "digest=$(sha256sum ../SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@v4
         id: provenance
         with:
@@ -605,16 +620,14 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build, smoke]
+    needs: [prepare, build, smoke, check_packages]
     if: >-
       ${{ !cancelled() && !failure() && needs.prepare.result == 'success'
       && needs.build.result == 'success' && needs.smoke.result == 'success'
-      && inputs.do-release && !inputs.release-check && !inputs.repro }}
+      && needs.check_packages.result == 'success' && inputs.do-release && !inputs.release-check && !inputs.repro }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write  # the Sigstore certificate of the packages' provenance
-      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -622,15 +635,13 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # SLSA build provenance of every package, signed with this run's GitHub OIDC identity
-      # (main.yml at this ref) and listed at /attestations. A renamed copy (zelium-dev) has the
-      # same digest, so it verifies too.
-      - name: Attest the packages
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: |
-            dist/*.exe
-            dist/*.zip
+      - name: Require the exact packages verified after smoke testing
+        env:
+          EXPECTED: ${{ needs.check_packages.outputs.checksums-sha256 }}
+        run: |
+          export LC_ALL=C
+          (cd dist && sha256sum -- *.exe *.zip) > SHA256SUMS.txt
+          printf '%s  SHA256SUMS.txt\n' "$EXPECTED" | sha256sum -c -
 
       - name: Write how to verify the packages
         env:
@@ -655,7 +666,7 @@ jobs:
           gh attestation verify $example \\
             --repo $GITHUB_REPOSITORY \\
             --signer-workflow $GITHUB_REPOSITORY/.github/workflows/main.yml@$GITHUB_REF \\
-            --source-ref $GITHUB_REF \\
+            --source-ref $GITHUB_REF --source-digest $GITHUB_SHA \\
             --deny-self-hosted-runners
           \`\`\`
           EOF
@@ -669,8 +680,6 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           ZELIUM_SHA: ${{ needs.prepare.outputs.zelium-sha }}
         run: |
-          cat dist/*SHA256SUMS* > SHA256SUMS.txt
-          rm dist/*SHA256SUMS*
           {
             echo "Zelium for Windows, built from zeliumhq/zelium@$ZELIUM_SHA on Helium $VERSION."
             echo
@@ -706,10 +715,10 @@ jobs:
             tag || return 1
             if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               [ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true ] || exit 1
-              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/* SHA256SUMS.txt
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*.exe dist/*.zip SHA256SUMS.txt
             else
               gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-                --title "Zelium $TAG" --notes-file notes.md dist/* SHA256SUMS.txt
+                --title "Zelium $TAG" --notes-file notes.md dist/*.exe dist/*.zip SHA256SUMS.txt
             fi
           }
           # A release created before an upload failed is found the next time.

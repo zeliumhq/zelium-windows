@@ -6,6 +6,7 @@
     python3 -m unittest discover -s tests
 """
 
+import hashlib
 import json
 import os
 import re
@@ -360,6 +361,21 @@ if [ "$(cat "$3")" = bad ]; then echo "no attestations found"; exit 1; fi
                         self.assertEqual(out.read_text(), 'signed')
                         out.unlink()
 
+    def test_stop_requires_a_clean_cas_report(self):
+        for count in ('0', '1', '-1', 'null', '"0"', None):
+            with self.subTest(count=count):
+                result = self.pwsh("""
+                    $ErrorActionPreference = 'Stop'
+                    $env:GITHUB_OUTPUT = Join-Path $env:RUNNER_TEMP 'output'
+                    $env:GITHUB_STEP_SUMMARY = Join-Path $env:RUNNER_TEMP 'summary'
+                    New-Item -ItemType Directory $CacheDir | Out-Null
+                    if ($env:REPORT) {
+                        Set-Content -LiteralPath $CacheLog -Value "final stats: $env:REPORT"
+                    }
+                    Stop-ReapiProxy 'read' 'loaded'
+                """, {'REPORT': '{"cas_mismatch_count":' + count + '}' if count else ''})
+                self.assertEqual(result.returncode == 0, count == '0', result.stdout + result.stderr)
+
     def test_check_fails_at_once_without_a_proxy(self):
         result = self.pwsh('Assert-ProxyServing')
         self.assertNotEqual(result.returncode, 0)
@@ -670,7 +686,7 @@ class ReproTest(unittest.TestCase):
         self.assertIn('cold-link: ${{ inputs.repro }}', self.main_jobs['build'])
         self.assertIn("COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}", BUILD_STEPS_YML.read_text())
         self.assertIn("env.COLD_LINK == 'false'", self.stage['Start the cache proxy'])
-        self.assertIn('needs: [prepare, build, smoke]', self.main_jobs['publish'])
+        self.assertIn('needs: [prepare, build, smoke, check_packages]', self.main_jobs['publish'])
 
     def test_release_comparison_blocks_packaging_until_it_passes(self):
         package = jobs(BUILD_STEPS_YML.read_text().split('\njobs:\n', 1)[1])['package']
@@ -690,7 +706,7 @@ class ReproTest(unittest.TestCase):
         self.assertIn('!cancelled()', check)
         for job in ('prepare', 'build', 'smoke'):
             self.assertIn(f"needs.{job}.result == 'success'", check)
-        self.assertIn('inputs.release-check && !inputs.do-release', check)
+        self.assertIn('(inputs.release-check || inputs.do-release)', check)
         self.assertIn("!inputs.repro && github.ref == 'refs/heads/main'", check)
         self.assertLess(check.index('installer.exe mini-installer.exe windows.zip'),
                         check.index('actions/attest-build-provenance'))
@@ -698,23 +714,61 @@ class ReproTest(unittest.TestCase):
         self.assertIn('gh attestation verify', check)
         self.assertIn('--deny-self-hosted-runners', check)
 
+    def test_publisher_requires_verified_digests_and_cannot_sign(self):
+        check = self.main_jobs['check_packages']
+        self.assertIn('--source-digest "$GITHUB_SHA"', check)
+        self.assertIn('steps.validate.outputs.digest', check)
+        publish = self.main_jobs['publish']
+        self.assertIn("needs.check_packages.result == 'success'", publish)
+        self.assertNotIn('id-token: write', publish)
+        self.assertNotIn('attestations: write', publish)
+        self.assertIn('needs.check_packages.outputs.checksums-sha256', publish)
+        self.assertLess(publish.index('sha256sum -c -'), publish.index('gh release'))
+        self.assertNotIn('dist/* SHA256SUMS.txt', publish)
+
     def test_provenance_requires_complete_package_sets(self):
-        script, = [s for _, s in run_blocks(self.main_jobs['check_packages'])
-                   if 'installer.exe mini-installer.exe windows.zip' in s]
+        validate, = [s for _, s in run_blocks(self.main_jobs['check_packages'])
+                     if 'installer.exe mini-installer.exe windows.zip' in s]
+        verify, = [s for _, s in run_blocks(self.main_jobs['publish']) if 'sha256sum -c -' in s]
         with tempfile.TemporaryDirectory() as temp:
             dist = Path(temp) / 'dist'
             dist.mkdir()
+            output = Path(temp) / 'output'
 
-            def accepted(arch):
-                return subprocess.run(['bash', '-ec', script], cwd=temp,
-                                      env=dict(os.environ, ARCH=arch)).returncode == 0
+            def accepted(arch, script=validate, expected=''):
+                output.write_text('')
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=temp,
+                                        env=dict(os.environ, ARCH=arch, TAG='1', EXPECTED=expected,
+                                                 GITHUB_OUTPUT=str(output)), capture_output=True)
+                return result.returncode == 0
 
             for arch in ('x64', 'arm64'):
+                sums = []
                 for suffix in ('installer.exe', 'mini-installer.exe', 'windows.zip'):
-                    (dist / f'zelium_1_{arch}-{suffix}').write_bytes(b'package')
-                self.assertEqual(accepted('both'), arch == 'arm64')
+                    name = f'zelium_1_{arch}-{suffix}'
+                    data = name.encode()
+                    (dist / name).write_bytes(data)
+                    sums.append(f'{hashlib.sha256(data).hexdigest()}  {name}\r\n')
+                (dist / f'SHA256SUMS-{arch}.txt').write_bytes(''.join(sums).encode())
                 self.assertEqual(accepted('x64'), arch == 'x64')
-            (dist / 'zelium_1_x64-windows.zip').write_bytes(b'')
+                self.assertEqual(accepted('both'), arch == 'arm64')
+            expected = output.read_text().strip().removeprefix('digest=')
+            self.assertTrue(accepted('both', verify, expected))
+            extra = dist / 'extra.txt'
+            extra.write_text('unexpected')
+            self.assertFalse(accepted('both'))
+            extra.unlink()
+            archive = dist / 'zelium_1_x64-windows.zip'
+            original = archive.read_bytes()
+            archive.write_bytes(b'changed')
+            self.assertFalse(accepted('both'))
+            # Even replacing the checksums cannot change the approved package set.
+            sums = dist / 'SHA256SUMS-x64.txt'
+            sums.write_text(sums.read_text().replace(hashlib.sha256(original).hexdigest(),
+                                                     hashlib.sha256(b'changed').hexdigest()))
+            self.assertTrue(accepted('both'))
+            self.assertFalse(accepted('both', verify, expected))
+            archive.write_bytes(b'')
             self.assertFalse(accepted('both'))
 
     def test_signing_credentials_are_for_release_packages_only(self):

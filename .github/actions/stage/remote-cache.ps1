@@ -568,13 +568,15 @@ function Stop-ReapiProxy([string] $Mode, [string] $Base) {
   }
   # A proxy that died still logged what it saw.
   if (-not $stats -and (Test-Path $CacheLog)) {
+    $saved = $false
     $line = Select-String -LiteralPath $CacheLog -Pattern 'final stats: (\{.*\})' | Select-Object -Last 1
     if ($line) { $stats = $line.Matches[0].Groups[1].Value | ConvertFrom-Json }
   }
   Show-ProxyLog
   if (Test-Path $CacheSummary) { Add-CacheSummary (Get-Content -Raw $CacheSummary) }
 
-  $mismatches = if ($stats) { [long]$stats.cas_mismatch_count } else { -1 }
+  $mismatches = $stats.cas_mismatch_count
+  if ($mismatches -isnot [long] -and $mismatches -isnot [int]) { $mismatches = -1 }
   $writes = if ($stats) { [long]$stats.ac_writes } else { 0 }
   $security = @(if (Test-Path $CacheLog) { Select-String -LiteralPath $CacheLog -SimpleMatch 'SECURITY:' })
   "writes=$writes" >> $env:GITHUB_OUTPUT
@@ -592,10 +594,10 @@ function Stop-ReapiProxy([string] $Mode, [string] $Base) {
 "@
     exit 1
   }
-  if (-not $stats) {
-    Write-Host "::warning::reapi-trust-proxy reported no stats; this stage's manifest is not published"
+  if ($mismatches -lt 0) {
+    throw 'The cache proxy did not report a valid CAS mismatch count'
   }
-  $ready = $Mode -eq 'write' -and $saved -and $null -ne $stats -and (Test-Path $CacheSaved)
+  $ready = $Mode -eq 'write' -and $saved -and (Test-Path $CacheSaved)
   if ($Mode -eq 'write' -and -not $ready) {
     Write-Host "::warning::reapi-trust-proxy saved no manifest; this stage's results are not published"
   } elseif ($ready -and $Base -notin @('loaded', 'missing', 'unverified')) {

@@ -340,6 +340,11 @@ The tree artifact is billed by the hour while it exists (a day at most).
 
 ## Verifying a release
 
+Release checks and releases validate the same package names and SHA-256 checksums after the smoke
+test. A job without release permissions attests each package and verifies the signed bundle.
+The publish job recomputes the checksums and compares them with the digest from that job before
+creating a tag or uploading any files.
+
 Each installer and zip that `main.yml` publishes has a signed SLSA build provenance attestation,
 listed at <https://github.com/zeliumhq/zelium-windows/attestations>. With the
 [GitHub CLI](https://cli.github.com):
@@ -352,9 +357,10 @@ gh attestation verify zelium_<version>_x64-installer.exe \
   --deny-self-hosted-runners
 ```
 
-It checks that the file is exactly what a run of this repository's `main.yml` from `main`
-published on a GitHub-hosted runner, and names that run. Each release's notes give the command
-for its own files. The Windows files in zelium's `dev` pre-release are renamed copies, and the
+It checks that a GitHub-hosted run of this repository's `main.yml` from `main` attested these exact
+bytes. A successful release check also produces attestations without publishing a release. The
+command in a release's notes additionally pins the zelium-windows commit with `--source-digest`.
+The Windows files in zelium's `dev` pre-release are renamed copies, and the
 check goes by content, so they verify the same way.
 
 ## Locally (Windows)
