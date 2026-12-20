@@ -149,7 +149,7 @@ jobs:
       check: ${{ steps.plan.outputs.check }}
     steps:
       # The CI package that every job which runs no build code uses.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
@@ -187,7 +187,7 @@ jobs:
     steps: &stage-steps
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
@@ -238,7 +238,7 @@ jobs:
     env:
       ZELIUM_STAGE: "1"
     steps: &sign-manifest
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
@@ -246,7 +246,7 @@ jobs:
         with:
           go-version-file: ${{ env.ZELIUM_CI_ROOT }}/tools/reapi-trust-proxy/go.mod
           cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zelium-cache-manifest-${{ inputs.arch }}-${{ env.ZELIUM_STAGE }}
           path: manifest
@@ -618,7 +618,7 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
@@ -700,7 +700,7 @@ jobs:
     outputs:
       ok: ${{ steps.gate.outputs.ok }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
@@ -734,11 +734,11 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zelium-unsigned-pe-${{ inputs.arch }}
           path: unsigned
@@ -768,7 +768,7 @@ jobs:
         id: hash
         shell: bash
         run: python "$ZELIUM_CI/zelium_ci" artifact hash signed --output signed-pe-sha256
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zelium-signed-pe-${{ inputs.arch }}
           path: signed/
@@ -790,14 +790,14 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/prepare-environment
         with:
           zelium-sha: ${{ inputs.zelium-sha }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zelium-signed-pe-${{ inputs.arch }}
           path: signed-pe
@@ -841,11 +841,11 @@ jobs:
     steps:
       - name: Keep line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zelium-repacked-${{ inputs.arch }}
           path: repacked
@@ -881,7 +881,7 @@ jobs:
             cat packages.sha256
             echo 'ZELIUM_PACKAGES_EOF'
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zelium-windows-${{ inputs.arch }}
           path: signed/
@@ -922,7 +922,7 @@ jobs:
       BASE: ${{ join(needs.*.outputs.thinlto-base, '') }}
       VERDICT: ${{ join(needs.*.outputs.thinlto-verdict, '') }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
@@ -952,7 +952,7 @@ jobs:
         run: >-
           python3 "$ZELIUM_CI/zelium_ci" proxy build --zelium-root "$ZELIUM_CI_ROOT"
           --out "$RUNNER_TEMP/zelium-proxy/reapi-trust-proxy" --output sha256 --path-output path
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.decide.outputs.action == 'publish'
         with:
           name: zelium-thinlto-${{ inputs.arch }}
@@ -1032,7 +1032,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/zelium-ci
