@@ -122,12 +122,13 @@ class FinishTest(unittest.TestCase):
 
     def test_the_check_compares_every_binary(self):
         """A tree that lacks one of the binaries is not checked (thinlto aside --require-all),
-        among them the update helper and the WER module"""
+        among them the WER module"""
         self.finish(base=SHA)
         (args, kwargs), = self.aside_calls
         self.assertTrue(kwargs.get('require_all'))
-        self.assertIn('helium_update_helper.exe', args[2])
         self.assertIn('chrome_wer.dll', args[2])
+        self.assertNotIn('helium_update_helper.exe', args[2])
+        self.assertNotIn('vk_swiftshader.dll', args[2])
         self.assertEqual(args[3], ('mini_installer.exe',))
 
     def test_restored_without_the_time_leaves_both_to_the_package_job(self):
