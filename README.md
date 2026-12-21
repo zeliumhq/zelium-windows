@@ -215,6 +215,14 @@ build cannot sign a manifest, and `cache-N` signs nothing a stage on another run
 other build of a commit on zelium's `main` reads `main`'s results and adds none. Each stage's job
 summary shows the proxy's hits, misses and writes.
 
+Every compile's key covers all of the Windows SDK's headers, not only those it includes:
+helium-windows mirrors the SDK's include directories into the tree
+(`third_party/helium_win_headers`), and its siso rule for `clang-cl` takes all of them as inputs.
+So every job that builds installs all of the SDK's features (`windows-sdk.ps1`, `/features +`),
+as the builds whose results are in the cache did. A selection of features leaves headers out
+(without `OptionId.DesktopCPParm64`: `shared\ksarm64.h`, `kxarm64.h` and `kxarm64unw.h`) and
+turns every compile into a miss.
+
 The cache does not replace the tree a stage hands on: every stage that does not finish hands its
 tree on, with the cache or without it. A stage that started from fresh sources instead would spend
 13 minutes preparing them and then replay every step of the stages before it, cache hits and the

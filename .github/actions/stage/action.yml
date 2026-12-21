@@ -252,35 +252,14 @@ runs:
         }
         exit 0
 
-    # For reapi-trust-proxy, which is built from zelium's CI package (ZELIUM_CI_ROOT), never from
-    # the zelium being built.
+    # For reapi-trust-proxy, which `cache run` builds from zelium's CI package (ZELIUM_CI_ROOT),
+    # never from the zelium being built.
     - name: Set up Go
       if: inputs.cache != 'off' && inputs.cache-endpoint != ''
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: ${{ env.ZELIUM_CI_ROOT }}\tools\reapi-trust-proxy\go.mod
         cache: false
-
-    # In the background while the tree downloads and unpacks; the build step hands the binary and
-    # the SHA-256 that `proxy build` printed to `cache run`, which checks the copy it runs against
-    # it (and builds the proxy itself when this did not finish). Nothing of the build has run in
-    # the job yet, and this step gets none of the cache's credentials.
-    - name: Start building reapi-trust-proxy
-      if: inputs.cache != 'off' && inputs.cache-endpoint != ''
-      continue-on-error: true
-      shell: pwsh
-      run: |
-        $dir = Join-Path $env:RUNNER_TEMP 'zelium-proxy'
-        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory $dir | Out-Null
-        $arguments = @(
-          "`"$(Join-Path $env:ZELIUM_CI 'zelium_ci')`"", 'proxy', 'build',
-          '--zelium-root', "`"$env:ZELIUM_CI_ROOT`"", '--out', "`"$(Join-Path $dir 'reapi-trust-proxy')`""
-        )
-        $process = Start-Process python -ArgumentList $arguments -PassThru -WindowStyle Hidden `
-          -RedirectStandardOutput (Join-Path $dir 'sha256') -RedirectStandardError (Join-Path $dir 'build.log')
-        Set-Content -LiteralPath (Join-Path $dir 'pid') -Value $process.Id -NoNewline
-        Write-Host "Building reapi-trust-proxy in the background (process $($process.Id))"
 
     # download-artifact retries a broken transfer itself, 5 seconds apart, which a longer storage
     # outage outlasts; a stage that fails here ends the chain. As with the upload below, it gets
@@ -339,28 +318,27 @@ runs:
         python -m zelium_windows.tree check src
         if ($LASTEXITCODE) { throw 'The tree lost its file times on the way (see above)' }
 
-    # Started by prepare-environment, in the background since (windows-sdk.ps1).
+    # Started by prepare-environment, in the background since (windows-sdk.ps1). Waited for here,
+    # not by build.py before gn: the installer runs as the runner's administrator and writes the
+    # headers that every compile's cache key covers, so it is done before any of the build's code
+    # runs beside it, and a failed install fails this step, not the build.
     - name: Wait for the Windows SDK
       shell: pwsh
-      env:
-        ZELIUM_ARCH: ${{ inputs.arch }}
       run: |
         $script = Join-Path $env:GITHUB_ACTION_PATH '..\prepare-environment\windows-sdk.ps1'
-        $arguments = @('wait')
-        if ($env:ZELIUM_ARCH -eq 'arm64') { $arguments += '-Arm64' }
-        pwsh -NoProfile -NonInteractive -File $script @arguments
+        pwsh -NoProfile -NonInteractive -File $script wait
         if ($LASTEXITCODE) { throw "The Windows SDK is not ready: $LASTEXITCODE" }
 
     # zelium's remote cache (README.md, "Remote cache"): `cache run` of zelium's CI package checks
-    # the settings, takes reapi-trust-proxy (built above, or builds it), pulls and verifies the
-    # slot's manifest (and the warm-up's, and in the first stage of an official x64 build the
-    # slot's ThinLTO cache, after which thinlto-base-in carries what it found on), starts
-    # the proxy, and runs build.py as untrusted code: without the job's tokens, the cache's
-    # credentials and the runner's file commands, with the proxy's address in SISO_REAPI_ADDRESS
-    # (which helium-windows builds for a remote cache with) and the mode in ZELIUM_REMOTE_CACHE.
-    # build.py reports the outputs below in ZELIUM_CHILD_OUTPUT (zelium_windows/ci.py). Then the
-    # proxy is stopped, and the manifest of what this stage stored is handed to the cache-N job
-    # only when the proxy found every blob it served intact. Exit 42 is build.py's "out of time".
+    # the settings, builds reapi-trust-proxy, pulls and verifies the slot's manifest (and the
+    # warm-up's, and in the first stage of an official x64 build the slot's ThinLTO cache, after
+    # which thinlto-base-in carries what it found on), starts the proxy, and runs build.py as
+    # untrusted code: without the job's tokens, the cache's credentials and the runner's file
+    # commands, with the proxy's address in SISO_REAPI_ADDRESS (which helium-windows builds for a
+    # remote cache with) and the mode in ZELIUM_REMOTE_CACHE. build.py reports the outputs below
+    # in ZELIUM_CHILD_OUTPUT (zelium_windows/ci.py). Then the proxy is stopped, and the manifest
+    # of what this stage stored is handed to the cache-N job only when the proxy found every blob
+    # it served intact. Exit 42 is build.py's "out of time".
     - name: Build
       id: build
       shell: pwsh
@@ -411,21 +389,6 @@ runs:
         if ($env:CACHE_MIN_EPOCH) { $run += @('--min-epoch', $env:CACHE_MIN_EPOCH) }
         if ($env:CACHE_WARM_KEY) { $run += @('--warm-key', $env:CACHE_WARM_KEY) }
         if ($env:THINLTO_BASE_IN) { $run += @('--thinlto-base-in', $env:THINLTO_BASE_IN) }
-        $proxy = Join-Path $env:RUNNER_TEMP 'zelium-proxy'
-        $pidFile = Join-Path $proxy 'pid'
-        if (Test-Path -LiteralPath $pidFile) {
-          $id = [int](Get-Content -LiteralPath $pidFile -Raw)
-          Wait-Process -Id $id -Timeout 900 -ErrorAction SilentlyContinue
-          $sha = @(Get-Content -LiteralPath (Join-Path $proxy 'sha256') -ErrorAction SilentlyContinue |
-            Where-Object { $_ -match '^[0-9a-f]{64}$' }) | Select-Object -Last 1
-          $binary = Join-Path $proxy 'reapi-trust-proxy.exe'
-          if ($sha -and (Test-Path -LiteralPath $binary) -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) {
-            $run += @('--proxy', $binary, '--proxy-sha256', $sha)
-          } else {
-            Get-Content -LiteralPath (Join-Path $proxy 'build.log') -ErrorAction SilentlyContinue | Write-Host
-            Write-Host '::warning::reapi-trust-proxy did not build in the background; cache run builds it'
-          }
-        }
         # Only the first stage restores the ThinLTO cache; the tree carries it on. A cold link
         # (COLD_LINK, build-steps.yml) never does.
         if ($env:ZELIUM_THINLTO_SLOT -and -not $env:TREE_SHA256 -and $env:COLD_LINK -ne 'true') {

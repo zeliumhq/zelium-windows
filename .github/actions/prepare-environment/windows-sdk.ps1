@@ -3,18 +3,20 @@
 # builds) waits for it right before the build.
 #   download  one attempt at the installer, only a whole one that Microsoft signed (1.4 MB, a WiX
 #             bundle)
-#   install   one attempt at installing the features the build uses (FEATURES, with -Arm64 those
-#             of an arm64 build, with -Full all of them), which the installer downloads from the
-#             same CDN; another attempt after a failure picks up what the last one left
+#   install   one attempt at installing all of the SDK's features, which the installer downloads
+#             from the same CDN; another attempt after a failure picks up what the last one left
 #   start     starts `run` in the background, unless the SDK is there already
 #   run       download and install, each through zelium_ci's retry, then writes the exit status
-#   wait      waits for `run`, shows its log and checks the files the build needs; installs what
-#             an arm64 build needs besides (-Arm64), and falls back to all features when a file is
-#             missing
+#   wait      waits for `run`, shows its log and checks the files the build needs
+#
+# All features (/features +), never a selection: every compile's remote-cache key covers all of
+# the SDK's headers, not only those it includes. helium-windows mirrors each include directory
+# into the tree (third_party/helium_win_headers) and its siso rule for clang-cl takes all of them
+# as inputs, so a header that a smaller selection leaves out changes every compile's key, and the
+# cache's results (all made with every feature) are all misses. OptionId.DesktopCPParm64 alone
+# brings shared\ksarm64.h, kxarm64.h and kxarm64unw.h: without it, a build missed on every compile.
 param(
   [Parameter(Mandatory)] [ValidateSet('download', 'install', 'start', 'run', 'wait')] [string] $Step,
-  [switch] $Arm64,
-  [switch] $Full,
   [int] $TimeoutMinutes = 90
 )
 $ErrorActionPreference = 'Stop'
@@ -27,34 +29,21 @@ $state = Join-Path $env:RUNNER_TEMP 'zelium-windows-sdk'
 $status = Join-Path $state 'status'
 $output = Join-Path $state 'run.log'
 
-# Only the features the build uses, not all of the SDK: signtool, the UWP headers and metadata
-# the build includes, the desktop headers and libraries for x86 and x64, and the debuggers
-# (dbghelp.dll, which the build copies next to the binaries).
-$FEATURES = @(
-  'OptionId.SigningTools'
-  'OptionId.UWPManaged'
-  'OptionId.UWPCPP'
-  'OptionId.DesktopCPPx86'
-  'OptionId.DesktopCPPx64'
-  'OptionId.WindowsDesktopDebuggers'
-)
-$ARM64_FEATURES = @('OptionId.DesktopCPParm64')
-
-# What the build needs of them: checked once the installer is done.
+# What the builds need of it, x64 and arm64 alike, checked once the installer is done; ksarm64.h
+# besides, which only a full install has (see above).
 $REQUIRED = @(
   "Include\$version\um\Windows.h"
+  "Include\$version\shared\ksarm64.h"
   'Debuggers\x64\dbghelp.dll'
+  'Debuggers\arm64\dbghelp.dll'
   "bin\$version\x64\rc.exe"
   "Lib\$version\ucrt\x64\ucrt.lib"
-)
-$ARM64_REQUIRED = @(
   "Lib\$version\ucrt\arm64\ucrt.lib"
   "Lib\$version\um\arm64\kernel32.lib"
-  'Debuggers\arm64\dbghelp.dll'
 )
 
-function Get-Missing([string[]] $files) {
-  @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $kits $_)) })
+function Get-Missing {
+  @($REQUIRED | Where-Object { -not (Test-Path -LiteralPath (Join-Path $kits $_)) })
 }
 
 function Invoke-Retried([string] $what, [string[]] $arguments, [string[]] $retry = @()) {
@@ -63,11 +52,11 @@ function Invoke-Retried([string] $what, [string[]] $arguments, [string[]] $retry
   if ($LASTEXITCODE) { throw "${what}: $LASTEXITCODE" }
 }
 
-function Install-Retried([string[]] $arguments) {
+function Install-Retried {
   if (-not (Test-Path -LiteralPath $setup)) {
     Invoke-Retried 'Downloading the Windows SDK installer' @('download')
   }
-  Invoke-Retried 'Installing the Windows SDK' (@('install') + $arguments) @('--attempts', '3', '--delay', '30')
+  Invoke-Retried 'Installing the Windows SDK' @('install') @('--attempts', '3', '--delay', '30')
 }
 
 switch ($Step) {
@@ -91,13 +80,10 @@ switch ($Step) {
   }
 
   'install' {
-    $features = if ($Full) { @('+') } elseif ($Arm64) { $ARM64_FEATURES } else { $FEATURES }
-    $required = if ($Arm64) { $ARM64_REQUIRED } else { $REQUIRED }
-    $arguments = @('/quiet', '/norestart', '/features') + $features + @('/log', $log)
-    Write-Host "Installing the Windows SDK $version`: $($features -join ' ')"
-    $installer = Start-Process $setup -ArgumentList $arguments -Wait -PassThru
+    Write-Host "Installing the Windows SDK $version, all features"
+    $installer = Start-Process $setup -ArgumentList '/quiet', '/norestart', '/features', '+', '/log', $log -Wait -PassThru
     $code = $installer.ExitCode
-    $missing = Get-Missing $required
+    $missing = Get-Missing
     if ($code -in @(0, 3010) -and -not $missing) { exit 0 }
     if (Test-Path $log) { Get-Content $log -Tail 25 | Write-Host }
     if ($code -in @(0, 3010)) { throw "the installer exited with $code, but $($missing -join ', ') is missing" }
@@ -107,11 +93,17 @@ switch ($Step) {
   'start' {
     Remove-Item -Recurse -Force $state -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $state | Out-Null
-    if (-not (Get-Missing $REQUIRED)) {
+    if (-not (Get-Missing)) {
       Write-Host "The Windows SDK $version is installed"
       Set-Content -LiteralPath $status -Value 0 -NoNewline
       exit 0
     }
+    # The background process holds the step's output, so 5 seconds after the step's shell exits
+    # the runner kills the step's process tree, which it finds by parent process ID from the
+    # shell's (actions/runner's ProcessInvoker): a process the shell started itself dies with the
+    # step. This one's parent is the pwsh that runs `start` (prepare-environment's
+    # `pwsh -File windows-sdk.ps1 start`), which has exited by then, so the walk never reaches it.
+    # If it is killed all the same, wait installs the SDK itself.
     $process = Start-Process pwsh -PassThru -WindowStyle Hidden `
       -ArgumentList @('-NoProfile', '-NonInteractive', '-File', "`"$PSCommandPath`"", 'run') `
       -RedirectStandardOutput $output -RedirectStandardError "$output.err"
@@ -124,7 +116,7 @@ switch ($Step) {
     $code = 0
     try {
       Invoke-Retried 'Downloading the Windows SDK installer' @('download')
-      Install-Retried @()
+      Install-Retried
     } catch {
       Write-Host "::warning::$_"
       $code = 1
@@ -138,7 +130,7 @@ switch ($Step) {
   'wait' {
     if (-not (Test-Path -LiteralPath $state)) {
       # Nothing started it (a job without prepare-environment): install it now.
-      Install-Retried @()
+      Install-Retried
     } else {
       $started = Get-Date
       $deadline = $started.AddMinutes($TimeoutMinutes)
@@ -164,25 +156,12 @@ switch ($Step) {
       Write-Host ('Waited {0:N1} minutes for the Windows SDK: {1}' -f ((Get-Date) - $started).TotalMinutes, $code)
       if ($code -eq 'stopped') {
         Write-Host '::warning::The background install of the Windows SDK stopped without a result; installing it now'
-        Install-Retried @()
+        Install-Retried
       } elseif ($code -ne '0') {
         throw "The Windows SDK did not install: $code"
       }
     }
-    $missing = Get-Missing $REQUIRED
-    if ($missing) {
-      Write-Host "::warning::The Windows SDK lacks $($missing -join ', '); installing all of its features"
-      Install-Retried @('-Full')
-    }
-    if ($Arm64 -and (Get-Missing $ARM64_REQUIRED)) {
-      try {
-        Install-Retried @('-Arm64')
-      } catch {
-        Write-Host "::warning::$_; installing all of the Windows SDK's features"
-        Install-Retried @('-Full', '-Arm64')
-      }
-    }
-    $missing = Get-Missing ($REQUIRED + $(if ($Arm64) { $ARM64_REQUIRED } else { @() }))
+    $missing = Get-Missing
     if ($missing) { throw "The Windows SDK $version lacks $($missing -join ', ')" }
     Write-Host "The Windows SDK $version is ready"
     exit 0

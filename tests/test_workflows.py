@@ -468,20 +468,15 @@ class StageActionTest(unittest.TestCase):
         self.assertEqual(output_value(self.text, 'thinlto-base-out'), 'steps.build.outputs.thinlto-base')
         self.assertNotIn('thinlto-link-base', self.text)
 
-    def test_proxy_built_while_the_tree_downloads(self):
-        names = ('Set up Go', 'Start building reapi-trust-proxy', 'Download the tree', 'Build')
-        self.assertEqual([self.order.index(name) for name in names],
-                         sorted(self.order.index(name) for name in names))
-        start = self.steps['Start building reapi-trust-proxy']
-        self.assertIn('continue-on-error: true', start)
-        self.assertIn("'proxy', 'build'", start)
-        self.assertNotIn('inputs.cache-client-key', start)
+    def test_cache_run_builds_the_proxy(self):
+        # Once, in the build step: a proxy that a step's shell starts building in the background
+        # dies with that step (StepsDoNotStartBackgroundProcessesTest), and `cache run` then
+        # downloaded the Go modules and built it again.
+        self.assertLess(self.order.index('Set up Go'), self.order.index('Build'))
+        self.assertEqual([name for name in self.order if 'proxy' in name.lower()], [])
         build = self.steps['Build']
-        # Only a copy of the digest proxy build printed, which cache run checks, and otherwise
-        # cache run builds it.
-        self.assertIn("$run += @('--proxy', $binary, '--proxy-sha256', $sha)", build)
-        self.assertIn("-match '^[0-9a-f]{64}$'", build)
-        self.assertIn('cache run builds it', build)
+        self.assertNotIn('--proxy', build)
+        self.assertNotIn('zelium-proxy', self.text)
 
     def test_sdk_ready_before_the_build(self):
         names = ('Unpack the tree', 'Wait for the Windows SDK', 'Build')
@@ -489,8 +484,9 @@ class StageActionTest(unittest.TestCase):
                          sorted(self.order.index(name) for name in names))
         wait = self.steps['Wait for the Windows SDK']
         self.assertIn("'..\\prepare-environment\\windows-sdk.ps1'", wait)
-        self.assertIn("$arguments = @('wait')", wait)
-        self.assertIn("if ($env:ZELIUM_ARCH -eq 'arm64') { $arguments += '-Arm64' }", wait)
+        self.assertIn('pwsh -NoProfile -NonInteractive -File $script wait\n', wait)
+        # All features for either architecture (windows-sdk.ps1): no second install for arm64.
+        self.assertNotIn('Arm64', wait)
         self.assertNotIn('continue-on-error', wait)
 
     def test_build_leaves_time_to_pack(self):
@@ -1187,28 +1183,34 @@ class BumpTest(unittest.TestCase):
 
 
 class WindowsSdkTest(unittest.TestCase):
-    """The Windows SDK: only the build's features, installed while the job does other work"""
+    """The Windows SDK: all of its features, installed while the job does other work"""
 
     def setUp(self):
         self.script = (ACTIONS / 'prepare-environment' / 'windows-sdk.ps1').read_text()
+        self.code = '\n'.join(line for line in self.script.splitlines()
+                              if not line.lstrip().startswith('#'))
 
-    def test_only_the_features_the_build_uses(self):
-        features = re.search(r'\n\$FEATURES = @\(\n((?:  .*\n)+)\)\n', self.script)
-        self.assertEqual([line.strip().strip("'") for line in features[1].splitlines()],
-                         ['OptionId.SigningTools', 'OptionId.UWPManaged', 'OptionId.UWPCPP',
-                          'OptionId.DesktopCPPx86', 'OptionId.DesktopCPPx64',
-                          'OptionId.WindowsDesktopDebuggers'])
-        self.assertIn("$ARM64_FEATURES = @('OptionId.DesktopCPParm64')", self.script)
-        # All of them only when a file the build needs is missing.
-        self.assertIn("$features = if ($Full) { @('+') } elseif ($Arm64) { $ARM64_FEATURES } "
-                      'else { $FEATURES }', self.script)
-        self.assertEqual(self.script.count("@('+')"), 1)
+    def test_all_features(self):
+        # Every compile's cache key covers all of the SDK's headers (helium-windows'
+        # third_party/helium_win_headers), and the cache's results were all made with every
+        # feature: a selection without OptionId.DesktopCPParm64 lacks shared\ksarm64.h, and a
+        # build with it missed every compile.
+        self.assertIn("-ArgumentList '/quiet', '/norestart', '/features', '+', '/log', $log", self.code)
+        self.assertEqual(self.code.count("'/features'"), 1)
+        self.assertNotIn('OptionId.', self.code)
+        self.assertNotIn('$Arm64', self.code)
+        self.assertNotIn('$Full', self.code)
 
     def test_checks_the_files_the_build_needs(self):
+        required = self.script.split('$REQUIRED = @(', 1)[1].split('\n)', 1)[0]
         for path in ('"Include\\$version\\um\\Windows.h"', "'Debuggers\\x64\\dbghelp.dll'",
-                     '"bin\\$version\\x64\\rc.exe"', '"Lib\\$version\\ucrt\\x64\\ucrt.lib"'):
+                     '"bin\\$version\\x64\\rc.exe"', '"Lib\\$version\\ucrt\\x64\\ucrt.lib"',
+                     "'Debuggers\\arm64\\dbghelp.dll'", '"Lib\\$version\\ucrt\\arm64\\ucrt.lib"',
+                     '"Lib\\$version\\um\\arm64\\kernel32.lib"',
+                     # Only a full install has it: a guard for the cache key.
+                     '"Include\\$version\\shared\\ksarm64.h"'):
             with self.subTest(path=path):
-                self.assertIn(path, self.script.split('$REQUIRED = @(', 1)[1].split(')', 1)[0])
+                self.assertIn(path, required)
         self.assertIn("$version = '10.0.28000.0'", self.script)
 
     def test_started_by_prepare_environment_and_awaited(self):
@@ -1237,6 +1239,23 @@ class WindowsSdkTest(unittest.TestCase):
         result = subprocess.run([pwsh, '-NoProfile', '-NonInteractive', '-Command', script],
                                 capture_output=True, text=True, check=False)
         self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+
+
+class StepsDoNotStartBackgroundProcessesTest(unittest.TestCase):
+    """A process that a step's shell starts and leaves running holds the step's output, so 5
+    seconds after the shell exits the runner kills the step's process tree, which it finds by
+    parent process ID from the shell's (actions/runner's ProcessInvoker). The one background job,
+    the Windows SDK's, is started by a pwsh of its own (windows-sdk.ps1 start) that has exited by
+    then, which that walk never gets past."""
+
+    def test_no_run_block_starts_one(self):
+        files = sorted(WORKFLOWS.glob('*.yml')) + sorted(ACTIONS.glob('*/action.yml'))
+        self.assertIn(ACTIONS / 'stage' / 'action.yml', files)
+        for path in files:
+            for number, block in run_blocks(path.read_text()):
+                for word in ('Start-Process', 'Start-Job', 'nohup', 'disown'):
+                    with self.subTest(path=path.name, line=number, word=word):
+                        self.assertNotIn(word, block)
 
 
 class EpochTest(unittest.TestCase):

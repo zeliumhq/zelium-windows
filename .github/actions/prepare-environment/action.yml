@@ -34,10 +34,11 @@ runs:
         path: zelium
         persist-credentials: false
 
-    # The SDK helium-windows builds with, only the features the build uses (windows-sdk.ps1). It
-    # installs in the background while the job copies the checkout and (in a stage) downloads and
-    # unpacks the tree; the stage action waits for it right before the build. Every stage installs
-    # it on a fresh runner, so a CDN hiccup must not end the whole chain: each part is retried.
+    # The SDK helium-windows builds with, all of its features: every compile's cache key covers all
+    # of its headers (windows-sdk.ps1). It installs in the background while the job copies the
+    # checkout and (in a stage) downloads and unpacks the tree; the stage action waits for it right
+    # before the build. Every stage installs it on a fresh runner, so a CDN hiccup must not end the
+    # whole chain: each part is retried.
     - name: Start installing Windows SDK 10.0.28000.0
       shell: pwsh
       run: |
