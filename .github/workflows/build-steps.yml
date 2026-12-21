@@ -36,7 +36,8 @@ on:
       warm-key:
         description: >-
           <Helium version>-<12 hex digits of its helium-chromium commit>, for the manifests of a
-          cache warm-up of this Helium (warm-helium-cache.yml); a release uses none
+          cache warm-up of this Helium (warm-helium-cache.yml), verified as signed by
+          warm-helium-shard.yml on main; a release uses them too, a repro-slot build none
         required: false
         default: ''
         type: string
@@ -209,7 +210,7 @@ jobs:
           cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
           cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
           cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
-          cache-warm-key: ${{ !inputs.release-build && inputs.warm-key || '' }}
+          cache-warm-key: ${{ inputs.repro-slot == '' && inputs.warm-key || '' }}
           thinlto-check: ${{ needs.setup.outputs.check }}
           thinlto-base-in: ${{ join(needs.*.outputs.thinlto-base-out, '') }}
           repro-slot: ${{ inputs.repro-slot }}
@@ -646,7 +647,7 @@ jobs:
           cache-ca-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
           cache-client-cert: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
           cache-client-key: ${{ inputs.cache != 'off' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
-          cache-warm-key: ${{ !inputs.release-build && inputs.warm-key || '' }}
+          cache-warm-key: ${{ inputs.repro-slot == '' && inputs.warm-key || '' }}
           thinlto-check: ${{ needs.setup.outputs.check }}
           thinlto-base-in: >-
             ${{ needs.stage-12.outputs.thinlto-base-out || needs.stage-11.outputs.thinlto-base-out
