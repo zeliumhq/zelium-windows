@@ -24,17 +24,21 @@ zelium's zelium_strings.grd lists: grit stops the build when one of them is miss
 
 apply_i18n.py reads Helium's translations and tools from zelium's helium-linux submodule
 (helium-linux/helium-chromium), which CI does not check out. It then gets helium-windows'
-helium-chromium instead, the same commit (tools/align.py check). A zelium from before
-apply_i18n.py (2026-12-15) gets Helium's translations from i18n_apply.py, as helium-windows
-writes them.
+helium-chromium instead, the same commit (tools/align.py check), with --helium PATH. The zelium
+being built can be older than that option, which came on 2026-12-21 (zelium aa48e7c): such an
+apply_i18n.py reads helium-chromium from its globals HELIUM and HELIUM_I18N only, so it runs
+through
 
     python -m zelium_windows.strings SCRIPT HELIUM_CHROMIUM [ARGS...]
 
-runs zelium's apply_i18n.py (SCRIPT) with ARGS and HELIUM_CHROMIUM as its helium-chromium.
+which runs zelium's apply_i18n.py (SCRIPT) with ARGS and HELIUM_CHROMIUM as its helium-chromium.
+A zelium from before apply_i18n.py (2026-12-15) gets Helium's translations from i18n_apply.py,
+as helium-windows writes them.
 """
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -49,8 +53,10 @@ DOMAIN_FILES = HELIUM_REPO / 'domain_substitution.list'
 APPLY_I18N = Path('scripts') / 'apply_i18n.py'
 ZELIUM_HELIUM = Path('helium-linux') / 'helium-chromium'
 
-# The globals of apply_i18n.py that say where helium-chromium is.
+# The globals through which an apply_i18n.py older than its --helium finds helium-chromium. Every
+# later one has no HELIUM_I18N.
 _HELIUM_GLOBALS = ('HELIUM', 'HELIUM_I18N')
+_HELIUM_I18N_GLOBAL = re.compile(r'^HELIUM_I18N\s*=', re.MULTILINE)
 
 
 class TranslationError(RuntimeError):
@@ -75,14 +81,20 @@ def helium_for(zelium_dir):
     return HELIUM_REPO
 
 
+def takes_helium_option(script):
+    """Whether zelium's apply_i18n.py takes its helium-chromium with --helium: every one but those
+    that still read it from the global HELIUM_I18N"""
+    return not _HELIUM_I18N_GLOBAL.search(Path(script).read_text(encoding='utf-8'))
+
+
 def apply_i18n_command(tree, zelium_dir):
     """The command that runs zelium's apply_i18n.py over tree"""
-    return [
-        sys.executable, '-m', __name__,
-        str(Path(zelium_dir) / APPLY_I18N),
-        str(helium_for(zelium_dir)), '--tree',
-        str(Path(tree).resolve())
-    ]
+    script = Path(zelium_dir) / APPLY_I18N
+    helium = str(helium_for(zelium_dir))
+    tree = str(Path(tree).resolve())
+    if takes_helium_option(script):
+        return [sys.executable, str(script), '--helium', helium, '--tree', tree]
+    return [sys.executable, '-m', __name__, str(script), helium, '--tree', tree]
 
 
 def apply_translations(tree, zelium_dir):
@@ -123,7 +135,8 @@ def missing_translations(tree, grd_paths):
 
 
 def _run_apply_i18n(argv):
-    """Runs zelium's apply_i18n.py (argv[0]) with argv[2:], its helium-chromium set to argv[1]"""
+    """Runs an apply_i18n.py older than its --helium (argv[0]) with argv[2:], its helium-chromium
+    set to argv[1]"""
     if len(argv) < 2:
         sys.exit('usage: python -m zelium_windows.strings SCRIPT HELIUM_CHROMIUM [ARGS...]')
     script, helium = Path(argv[0]), Path(argv[1])
