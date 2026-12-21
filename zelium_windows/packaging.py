@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import filescfg  # helium-chromium/utils
@@ -54,6 +55,9 @@ _INSTALL_MODES = SOURCE_TREE / 'chrome' / 'install_static' / 'chromium_install_m
 # and the VMP signatures under vmp/.
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 VMP_DIR = 'vmp'
+# The files of the NSIS installer that the package check compares, as installer/zelium.nsi names
+# them.
+_NSIS_CHECKED = ('helium.7z', 'setup.exe')
 
 
 def helium_version_string():
@@ -258,6 +262,52 @@ def _build_staged_packages(work, build_outputs, seven_zip):
     return create_packages(work / 'portable', outputs, installer_inputs=work), outputs
 
 
+def verify_nsis_installer(nsis, temp, seven_zip, expected):
+    """helium-windows' release.verify_nsis_installer, extracting only the two files it compares
+
+    installer/zelium.nsi stores setup.exe and the installer archive (SetCompress off) but
+    compresses the side panels of its welcome and finish pages (SetCompress auto), and 7-Zip
+    cannot extract such a mixed-mode NSIS installer whole: `7z x` of it ends with "ERROR: Not
+    implemented" and exit status 2. Like tools/compare_builds.py, this extracts setup.exe and
+    helium.7z alone; upstream's check compares no other file. Each must be there exactly once and
+    be the signed input.
+    """
+    directory = temp / 'nsis'
+    directory.mkdir()
+    # -aou: a second entry of the same path is extracted under another name, not over the first.
+    subprocess.run([
+        str(seven_zip), 'x', str(nsis), f'-o{directory}', '-y', '-aou',
+        *(f'-ir!{name}' for name in _NSIS_CHECKED)
+    ],
+                   check=True)
+    extracted = {
+        path.relative_to(directory).as_posix(): path
+        for path in sorted(directory.rglob('*')) if not path.is_dir()
+    }
+    if sorted(Path(relative).name for relative in extracted) != sorted(_NSIS_CHECKED):
+        raise ValueError('want one setup.exe and one helium.7z from the NSIS installer, got: ' +
+                         (', '.join(extracted) or 'nothing'))
+    found = {path.name: path for path in extracted.values()}
+    for name, value in (('setup.exe', expected['setup']), ('helium.7z', expected['archive'])):
+        release.check_equal(release.digest(found[name]), value, f'NSIS {name}')
+
+
+def verify_packages(work, seven_zip, installer, mini_installer, portable, expected):
+    """helium-windows' release.verify_packages, with verify_nsis_installer in place of upstream's
+    check of the NSIS installer: each package must hold exactly the signed files of work
+
+    A check that helium-windows adds to its verify_packages has to be added here too
+    (tests/test_packaging.py compares the two).
+    """
+    expected = {**expected, 'archive': release.digest(work / 'helium.packed.7z')}
+    with tempfile.TemporaryDirectory(prefix='verify-', dir=work) as temp:
+        temp = Path(temp)
+        release.verify_mini_installer(mini_installer, temp, seven_zip, expected)
+        verify_nsis_installer(installer, temp, seven_zip, expected)
+        release.verify_portable_zip(portable, expected)
+    print('Verified both installers and the portable zip against the signed files', flush=True)
+
+
 def write_checksums(files, directory, cpu):
     """SHA256SUMS-<cpu>.txt, named by CPU so that two architectures' sums can sit together"""
     lines = []
@@ -299,7 +349,7 @@ def repack(build_outputs, signed_dir, output_dir, arch=None):
         }
         (installer, mini_installer, portable), _ = _build_staged_packages(
             work, build_outputs, seven_zip)
-        release.verify_packages(work, seven_zip, installer, mini_installer, portable, expected)
+        verify_packages(work, seven_zip, installer, mini_installer, portable, expected)
         output_dir.mkdir(parents=True)
         for file in (installer, mini_installer, portable):
             shutil.copy2(file, output_dir / file.name)

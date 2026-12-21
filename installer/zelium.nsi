@@ -249,7 +249,8 @@ Section "Install" SecInstall
   SetOutPath "$TEMP\zelium_install"
   DetailPrint "Extracting installation files..."
   File "${SETUP_EXE}"
-  ; setup.exe takes any archive name; release.py's package check looks for helium.7z.
+  ; setup.exe takes any archive name; the package check (zelium_windows/packaging.py) looks for
+  ; helium.7z.
   File /oname=helium.7z "${ARCHIVE_7Z}"
 
   ; Build setup.exe command line

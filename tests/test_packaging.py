@@ -10,6 +10,7 @@ tools of the source tree (7z, makensis, resedit) are replaced: only the bookkeep
 
 import hashlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -113,8 +114,11 @@ class PackagingTest(unittest.TestCase):
         stage, seven_zip, printed = self.patches()
         with stage, seven_zip, printed, \
                 mock.patch.object(packaging, '_build_staged_packages', side_effect=build), \
-                mock.patch.object(packaging.release, 'verify_packages') as verify:
+                mock.patch.object(packaging, 'verify_packages') as verify, \
+                mock.patch.object(packaging.release, 'verify_packages') as upstream:
             packaging.repack(self.out, signed, output, 'x64')
+        # Upstream's check extracts the whole NSIS installer, which 7-Zip cannot do for zelium's.
+        upstream.assert_not_called()
         made['expected'] = verify.call_args[0][5]
         return output, made
 
@@ -247,6 +251,115 @@ class PackagingTest(unittest.TestCase):
         self.args(fast=False, cpu='arm64')
         with self.assertRaisesRegex(ValueError, 'the build is arm64, not x64'):
             packaging.package(self.out, self.temp / 'packages', 'x64')
+
+
+class FakeSevenZip:
+    """subprocess.run for `7z x`: writes entries (relative path: bytes) to the -o directory"""
+
+    def __init__(self, entries):
+        self.entries = entries
+        self.commands = []
+
+    def __call__(self, command, check=False):
+        self.commands.append((command, check))
+        directory = Path(next(arg[2:] for arg in command if arg.startswith('-o')))
+        for relative, data in self.entries.items():
+            write(directory / relative, data)
+
+
+@unittest.skipIf(packaging is None or not (CI_DIR / 'zelium_ci').is_dir(),
+                 'no helium-windows or zelium CI package')
+class NsisInstallerTest(unittest.TestCase):
+    """The package check of the NSIS installer, which extracts only setup.exe and helium.7z"""
+
+    SETUP = '$TEMP/zelium_install/setup.exe'
+    ARCHIVE = '$TEMP/zelium_install/helium.7z'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        self.expected = {'setup': digest(b'signed setup.exe'), 'archive': digest(b'archive')}
+
+    def verify(self, entries):
+        seven_zip = FakeSevenZip(entries)
+        with mock.patch.object(packaging.subprocess, 'run', side_effect=seven_zip):
+            packaging.verify_nsis_installer(Path('installer.exe'), self.temp, Path('7z'),
+                                            self.expected)
+        return seven_zip.commands
+
+    def test_both_files_of_the_signed_inputs(self):
+        (command, check), = self.verify({self.SETUP: b'signed setup.exe',
+                                          self.ARCHIVE: b'archive'})
+        self.assertTrue(check)
+        self.assertEqual(command[:3], ['7z', 'x', 'installer.exe'])
+        # Never the whole installer, whose compressed bitmaps 7-Zip cannot extract.
+        self.assertEqual(sorted(arg for arg in command if arg.startswith('-i')),
+                         ['-ir!helium.7z', '-ir!setup.exe'])
+        self.assertIn('-aou', command)
+
+    def test_a_file_that_is_not_the_signed_input(self):
+        for entries, name in (({self.SETUP: b'unsigned setup.exe', self.ARCHIVE: b'archive'},
+                               'setup.exe'),
+                              ({self.SETUP: b'signed setup.exe', self.ARCHIVE: b'other'},
+                               'helium.7z')):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, f'NSIS {name} differs'):
+                    self.verify(entries)
+                shutil.rmtree(self.temp / 'nsis')
+
+    def test_a_missing_file(self):
+        for entries in ({self.SETUP: b'signed setup.exe'}, {self.ARCHIVE: b'archive'}, {}):
+            with self.subTest(entries=sorted(entries)):
+                with self.assertRaisesRegex(ValueError, 'want one setup.exe and one helium.7z'):
+                    self.verify(entries)
+                shutil.rmtree(self.temp / 'nsis')
+
+    def test_a_file_twice(self):
+        """-aou renames a second entry of the same path; another directory keeps the name"""
+        for extra in ('$TEMP/zelium_install/setup_1.exe', '$PLUGINSDIR/helium.7z'):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(ValueError, 'want one setup.exe and one helium.7z'):
+                    self.verify({self.SETUP: b'signed setup.exe', self.ARCHIVE: b'archive',
+                                 extra: b'archive'})
+                shutil.rmtree(self.temp / 'nsis')
+
+    def test_a_failed_extraction(self):
+        failed = subprocess.CalledProcessError(2, ['7z'])
+        with mock.patch.object(packaging.subprocess, 'run', side_effect=failed):
+            with self.assertRaises(subprocess.CalledProcessError):
+                packaging.verify_nsis_installer(Path('installer.exe'), self.temp, Path('7z'),
+                                                self.expected)
+
+    def test_the_other_packages_as_upstream_checks_them(self):
+        work = self.temp / 'work'
+        write(work / 'helium.packed.7z', b'archive')
+        expected = {'payload': {'a': 'b'}, 'portable': {'c': 'd'}, 'setup': 'e'}
+        release = packaging.release
+        with mock.patch.object(release, 'verify_mini_installer') as mini, \
+                mock.patch.object(release, 'verify_nsis_installer') as upstream, \
+                mock.patch.object(packaging, 'verify_nsis_installer') as nsis, \
+                mock.patch.object(release, 'verify_portable_zip') as portable, \
+                mock.patch('builtins.print'):
+            packaging.verify_packages(work, Path('7z'), Path('i.exe'), Path('m.exe'),
+                                      Path('p.zip'), expected)
+        full = {**expected, 'archive': digest(b'archive')}
+        self.assertEqual(mini.call_args[0][::2], (Path('m.exe'), Path('7z')))
+        self.assertEqual(mini.call_args[0][3], full)
+        self.assertEqual(nsis.call_args[0][::2], (Path('i.exe'), Path('7z')))
+        self.assertEqual(nsis.call_args[0][3], full)
+        portable.assert_called_once_with(Path('p.zip'), full)
+        upstream.assert_not_called()
+        # The temporary directory of the checks is gone.
+        self.assertEqual(sorted(path.name for path in work.iterdir()), ['helium.packed.7z'])
+
+    def test_the_checks_of_upstream(self):
+        """verify_packages runs each of upstream's checks, its own NSIS one in place of
+        upstream's: a check that helium-windows adds to release.verify_packages fails this"""
+        names = {name for name in packaging.release.verify_packages.__code__.co_names
+                 if name.startswith('verify_')}
+        self.assertEqual(names, {'verify_mini_installer', 'verify_nsis_installer',
+                                 'verify_portable_zip'})
 
 
 class NoSigningCodeTest(unittest.TestCase):
