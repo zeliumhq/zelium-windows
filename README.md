@@ -303,7 +303,7 @@ that cache from one build to the next (zelium's `ci/zelium_ci/thinlto`, which
 Chromium warns that the cache can make builds non-deterministic (`build/config/compiler/BUILD.gn`,
 crbug.com/1486045), so it is checked. `build-steps.yml`'s `setup` job (`thinlto plan`) asks for a
 check until three checks in a row have passed, and again once the newest is a week old
-(`thinlto-check`: `auto`, `always` or `never`). When a restored link needs checking, the finishing
+(`thinlto-check`: `auto`, `always` or `never`). When a link needs checking, the finishing
 stage runs the comparison and packages on the same runner if more than 210 minutes remain. With
 less time, or in a release from `main`, which only the package job signs, it hands the original
 tree to the package job. The job that packages sets the cache and `chrome.dll` aside, links
@@ -312,6 +312,12 @@ entry the cold link wrote with the one of the same key. The packages use that se
 anything differs, the `thinlto` job replaces the slot with a reset marker, and the next builds
 link cold until one publishes a new cache; the steps `ThinLTO cache check passed` and `ThinLTO
 cache check found differences` are what the plan counts.
+
+A link needs checking when the plan asks for it and the first stage was handed a verified archive,
+restored or not: `cache run` reports the digest of an archive it handed the build as what the link
+started from, and the release gate and the `thinlto` job accept such a link only after this run's
+comparison. With an archive of another configuration, neither link has a cache; their identical
+verdict lets the `thinlto` job replace that archive with this build's.
 
 For publication the workflow requires a commit on zelium main and a standard GitHub-hosted
 runner on this repository's main. Official x64 releases can restore a verified ThinLTO archive

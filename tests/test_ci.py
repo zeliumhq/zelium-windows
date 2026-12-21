@@ -24,10 +24,12 @@ from zelium_windows import CI_DIR  # noqa: E402
 HAS_CI = (CI_DIR / 'zelium_ci' / '__main__.py').is_file()
 if HAS_CI:
     from zelium_ci import cache  # noqa: E402
+    from zelium_ci.thinlto import archive as thinlto_archive  # noqa: E402
     from zelium_windows import ci, profiles  # noqa: E402
 
 HOUR = 3600
 SHA = 'a' * 64
+SLOT = 'win-x64-official.thinlto'
 
 
 @unittest.skipUnless(HAS_CI, 'no zelium CI package (ZELIUM_CI or the submodule)')
@@ -65,8 +67,10 @@ class ReportTest(unittest.TestCase):
 class FinishTest(unittest.TestCase):
     """finish(): `thinlto stage-plan` decides; the pack and the comparison follow it"""
 
-    def finish(self, base='cold', elapsed=HOUR, rebuild=None, verdict='identical', **settings):
-        values = dict(slot='win-x64-official.thinlto', write=True, check=True,
+    def finish(self, base='cold', elapsed=HOUR, rebuild=None, verdict='identical', handed=None,
+               **settings):
+        """handed: what the tree's note of an archive handed to the build says; None: no note"""
+        values = dict(slot=SLOT, write=True, check=True,
                       package_allowed=True, pack_to='pack.tar.zst', started=0,
                       job_seconds=6 * HOUR)
         values.update(settings)
@@ -92,6 +96,9 @@ class FinishTest(unittest.TestCase):
                                   side_effect=lambda *args: calls.append(('verdict',)) or {'result': verdict}), \
                 mock.patch.object(ci, 'report', side_effect=lambda values, environ=None: reported.update(values)), \
                 mock.patch('builtins.print'), tempfile.TemporaryDirectory() as temp:
+            if handed is not None:
+                (Path(temp) / 'out').mkdir()
+                (Path(temp) / 'out' / ci.HANDED_FILE).write_text(handed)
             finished = ci.finish(Path(temp) / 'out', Path(temp) / 'check', fake_rebuild,
                                  settings=ci.Settings(**values), now=lambda: elapsed)
         self.aside_calls = aside.call_args_list
@@ -177,6 +184,144 @@ class FinishTest(unittest.TestCase):
         self.assertFalse(finished)
         self.assertEqual(reported['finished'], 'false')
         self.assertEqual(reported['package-here'], 'false')
+
+    def test_an_archive_handed_but_not_restored_is_compared(self):
+        """`cache run` reports the digest of every archive it handed the build, restored or not,
+        and the gate of a release requires this run's comparison of such a link: the build
+        compares it as a restored one (two links without the cache), and packs first"""
+        for handed in ('stale', 'reset', 'unknown', 'restored\n', 'garbled note'):
+            with self.subTest(handed=handed):
+                finished, reported, calls = self.finish(handed=handed)
+                self.assertTrue(finished)
+                self.assertEqual(calls, [('pack',), ('aside',), ('rebuild', 4 * HOUR),
+                                         ('verdict',)])
+                self.assertEqual(reported, {'finished': 'true', 'package-here': 'true',
+                                            'thinlto-required': 'true',
+                                            'thinlto-verdict': 'identical',
+                                            'thinlto-packed': 'true'})
+
+    def test_an_archive_handed_to_a_signed_release(self):
+        """The stage packs and hands the comparison on: the package job (read mode, the tree
+        with the note) compares and packs nothing"""
+        _, reported, calls = self.finish(handed='stale', package_allowed=False)
+        self.assertEqual(calls, [('pack',)])
+        self.assertEqual(reported['thinlto-required'], 'true')
+        self.assertEqual(reported['package-here'], 'false')
+        self.assertEqual(reported['thinlto-verdict'], '')
+        _, reported, calls = self.finish(handed='stale', write=False)
+        self.assertEqual(calls, [('aside',), ('rebuild', 4 * HOUR), ('verdict',)])
+        self.assertEqual(reported['thinlto-required'], 'true')
+        self.assertEqual(reported['thinlto-verdict'], 'identical')
+        self.assertEqual(reported['thinlto-packed'], 'false')
+
+    def test_an_archive_handed_without_the_time_leaves_both_to_the_package_job(self):
+        _, reported, calls = self.finish(handed='stale', elapsed=4 * HOUR)
+        self.assertEqual(calls, [('pack',)])
+        self.assertEqual(reported['thinlto-required'], 'true')
+        self.assertEqual(reported['package-here'], 'false')
+
+    def test_an_archive_handed_but_unchecked_is_not_packed(self):
+        """As a restored one: its publishing needs a verdict, which this run does not make"""
+        _, reported, calls = self.finish(handed='stale', check=False)
+        self.assertEqual(calls, [])
+        self.assertEqual(reported['thinlto-required'], 'false')
+        self.assertEqual(reported['thinlto-packed'], 'false')
+        self.assertEqual(reported['package-here'], 'true')
+
+    def test_without_a_slot_a_note_plays_no_part(self):
+        _, reported, calls = self.finish(handed='stale', slot='')
+        self.assertEqual(calls, [])
+        self.assertEqual(reported['thinlto-required'], 'false')
+
+
+@unittest.skipUnless(HAS_CI, 'no zelium CI package (ZELIUM_CI or the submodule)')
+class HandedTest(unittest.TestCase):
+    """before_build() notes in the tree an archive `cache run` handed the build"""
+
+    def before_build(self, temp, archive=True, status='stale', **environ):
+        out_dir = Path(temp) / 'out'
+        out_dir.mkdir(exist_ok=True)
+        path = Path(temp) / 'restore.tar.zst'
+        if archive:
+            path.write_bytes(b'archive')
+        values = {'ZELIUM_THINLTO_SLOT': SLOT, 'ZELIUM_THINLTO_ARCHIVE': str(path),
+                  'ZELIUM_REMOTE_CACHE': 'write'}
+        values.update(environ)
+
+        def fake_before_build(*args):
+            # As zelium_ci's: the archive is gone once the first stage restored it, or not.
+            path.unlink(missing_ok=True)
+            return status
+
+        with mock.patch.object(ci, 'thinlto_before_build',
+                               side_effect=fake_before_build) as before:
+            self.assertEqual(ci.before_build(out_dir, values), status)
+        before.assert_called_once()
+        return out_dir
+
+    def test_notes_what_came_of_the_archive(self):
+        for status, note in (('restored', 'restored'), ('stale', 'stale'), ('reset', 'reset'),
+                             (None, 'unknown')):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temp:
+                out_dir = self.before_build(temp, status=status)
+                self.assertEqual((out_dir / ci.HANDED_FILE).read_text(), note + '\n')
+                self.assertEqual(ci.read_handed(out_dir), note)
+
+    def test_nothing_handed_nothing_noted(self):
+        for archive, environ in ((False, {}), (True, {'ZELIUM_THINLTO_SLOT': ''}),
+                                 (True, {'ZELIUM_THINLTO_ARCHIVE': ''})):
+            with self.subTest(archive=archive, environ=environ), \
+                    tempfile.TemporaryDirectory() as temp:
+                out_dir = self.before_build(temp, archive=archive, status='cold', **environ)
+                self.assertFalse((out_dir / ci.HANDED_FILE).exists())
+                self.assertEqual(ci.read_handed(out_dir), '')
+
+    def test_a_later_stage_keeps_the_note(self):
+        """Only the first stage is handed an archive; the tree carries the note on"""
+        with tempfile.TemporaryDirectory() as temp:
+            out_dir = self.before_build(temp, status='stale')
+            self.before_build(temp, archive=False, status=None)
+            self.assertEqual(ci.read_handed(out_dir), 'stale')
+
+    def test_a_reset_marker_handed_is_noted_and_compared(self):
+        """zelium_ci's own restore of a reset marker: the link is cold, the comparison runs"""
+        with tempfile.TemporaryDirectory() as temp:
+            out_dir = Path(temp) / 'out'
+            out_dir.mkdir()
+            path = Path(temp) / 'restore.tar.zst'
+            path.write_bytes(thinlto_archive.reset_marker(SLOT))
+            with mock.patch('builtins.print'):
+                status = ci.before_build(out_dir, {'ZELIUM_THINLTO_SLOT': SLOT,
+                                                   'ZELIUM_THINLTO_ARCHIVE': str(path),
+                                                   'ZELIUM_REMOTE_CACHE': 'read'})
+            self.assertEqual(status, 'reset')
+            self.assertFalse(path.exists())
+            self.assertEqual(ci.thinlto_cache.read_base(out_dir), 'cold')
+            self.assertEqual(ci.read_handed(out_dir), 'reset')
+            calls, reported = [], {}
+
+            def report(values, environ=None):  # pylint: disable=unused-argument
+                reported.update(values)
+
+            with mock.patch.object(ci.thinlto_check, 'aside',
+                                   side_effect=lambda *args, **kwargs: calls.append('aside')), \
+                    mock.patch.object(ci.thinlto_check, 'verdict',
+                                      return_value={'result': 'identical'}), \
+                    mock.patch.object(ci, 'report', side_effect=report), \
+                    mock.patch('builtins.print'):
+                ci.finish(out_dir, Path(temp) / 'check', lambda seconds: True,
+                          settings=ci.Settings(slot=SLOT, check=True, started=0,
+                                               job_seconds=6 * HOUR),
+                          now=lambda: HOUR)
+            self.assertEqual(calls, ['aside'])
+            self.assertEqual(reported['thinlto-required'], 'true')
+            self.assertEqual(reported['thinlto-verdict'], 'identical')
+
+    def test_a_note_that_cannot_be_written_stops_the_build(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(ci, 'write_text', side_effect=OSError('disk full')), \
+                self.assertRaises(SystemExit):
+            self.before_build(temp)
 
 
 @unittest.skipUnless(HAS_CI, 'no zelium CI package (ZELIUM_CI or the submodule)')

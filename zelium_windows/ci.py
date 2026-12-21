@@ -13,14 +13,19 @@ outputs:
     package-here        true when this job packages: the build finished with the time for it (and
                         for the comparison first, when that is required), and the job may
                         (ZELIUM_PACKAGE_ALLOWED)
-    thinlto-required    true when the link started from a restored ThinLTO cache that this run
-                        checks (ZELIUM_THINLTO_CHECK, the plan of build-steps.yml's setup job)
+    thinlto-required    true when `cache run` handed the build a ThinLTO cache archive and this
+                        run checks (ZELIUM_THINLTO_CHECK, the plan of build-steps.yml's setup job)
     thinlto-verdict     identical, differ or incomplete, when this job compared
     thinlto-packed      true when the entries the build used are packed in ZELIUM_THINLTO_PACK,
                         for build-steps.yml's thinlto job to check, sign and publish
 
 What the link started from (thinlto-base) is `cache run`'s own finding, never the build's: build.py
-reads the base it restored only for its own plan, and `cache run` refuses to forward it.
+reads the base it restored only for its own plan, and `cache run` refuses to forward it. That
+finding is the archive's SHA-256 whenever `cache run` handed the build one, also when the build
+did not restore it (another link configuration's, or a reset marker), and the gate of a release
+requires this run's comparison for every such link. So the build compares whenever it was handed
+an archive: before_build() notes that in the tree (HANDED_FILE), for the job that finishes the
+build, which may be a later one.
 
 The ThinLTO cache itself is zelium_ci.thinlto's: before_build() restores it once per build and
 marks it before each job of a build that writes the remote cache; stopped() notes what a job that
@@ -45,6 +50,7 @@ from zelium_ci.thinlto import Refused, before_build as thinlto_before_build
 from zelium_ci.thinlto import cache as thinlto_cache
 from zelium_ci.thinlto import check as thinlto_check
 from zelium_ci.thinlto import policy
+from zelium_ci.thinlto.files import read_regular, write_text
 
 OUTPUTS = ('finished', 'package-here', 'thinlto-required', 'thinlto-verdict', 'thinlto-packed')
 PLATFORM = 'windows'
@@ -54,6 +60,10 @@ TITLE = 'ThinLTO cache'
 # CHECK_RESERVE for both and the link).
 CHECK_KEEP = 120 * 60
 REBUILD_KEEP = 60 * 60
+# In OUT_DIR, carried by the tree from job to job: the job that was handed an archive (the first)
+# writes what came of it, restored, stale, reset or unknown.
+HANDED_FILE = 'zelium-windows-thinlto-handed'
+HANDED_STATUSES = ('restored', 'stale', 'reset', 'unknown')
 
 
 def _flag(value):
@@ -96,10 +106,38 @@ class Settings:
 
 
 def before_build(out_dir, environ=None):
-    """zelium_ci.thinlto.before_build, marking in a build that writes the remote cache"""
+    """zelium_ci.thinlto.before_build, marking in a build that writes the remote cache
+
+    `cache run` puts only an archive it verified at ZELIUM_THINLTO_ARCHIVE, and then reports its
+    SHA-256 as what the link started from, whatever the restore makes of it: when one is there,
+    HANDED_FILE notes it in the tree.
+    """
     environ = dict(os.environ if environ is None else environ)
     environ['ZELIUM_THINLTO_MARK'] = _flag(environ.get('ZELIUM_REMOTE_CACHE') == 'write')
-    return thinlto_before_build(out_dir, PLATFORM, environ)
+    archive = environ.get('ZELIUM_THINLTO_ARCHIVE', '')
+    handed = bool(environ.get('ZELIUM_THINLTO_SLOT') and archive and os.path.isfile(archive))
+    status = thinlto_before_build(out_dir, PLATFORM, environ)
+    if handed:
+        try:
+            write_text(Path(out_dir) / HANDED_FILE, f'{status or "unknown"}\n')
+        except (OSError, Refused) as error:
+            # Without the note, the build would not compare a link that a release has to.
+            raise SystemExit(f'error: could not note that the build was handed a ThinLTO cache '
+                             f'archive: {error}') from error
+    return status
+
+
+def read_handed(out_dir):
+    """What came of the archive `cache run` handed the build (HANDED_FILE): restored, stale,
+    reset or unknown; '' when it was handed none"""
+    path = Path(out_dir) / HANDED_FILE
+    if not os.path.lexists(path):
+        return ''
+    try:
+        words = read_regular(path, 64).decode('ascii', 'replace').split()
+    except (OSError, Refused):
+        words = []
+    return words[0] if len(words) == 1 and words[0] in HANDED_STATUSES else 'unknown'
 
 
 def stopped(out_dir, settings=None, environ=None):
@@ -177,13 +215,17 @@ def finish(out_dir, check_dir, rebuild, settings=None, environ=None, now=time.ti
     """
     settings = settings or Settings.from_env(environ)
     base = thinlto_cache.base_digest(thinlto_cache.read_base(out_dir)) if settings.slot else ''
-    restored = base not in ('', 'cold')
+    handed = read_handed(out_dir) if settings.slot else ''
+    # As the gate sees it: an archive handed to the build counts as restored, used or not.
+    restored = base not in ('', 'cold') or bool(handed)
     plan = policy.stage_plan(finished=True, restored=restored, check=settings.check,
                              # The plan checks only builds that publish the cache.
                              mark=True, package_allowed=settings.package_allowed,
                              elapsed_seconds=int(now() - settings.started),
                              job_seconds=settings.job_seconds)
-    print(f'ThinLTO cache: {base or "none"}; {plan.reason}', flush=True)
+    print(f'ThinLTO cache: {base or "none"}'
+          + (f' (an archive was handed to the build: {handed})' if handed else '')
+          + f'; {plan.reason}', flush=True)
     packed = False
     if settings.slot and settings.write and settings.pack_to and (
             not restored or plan.check_required):
