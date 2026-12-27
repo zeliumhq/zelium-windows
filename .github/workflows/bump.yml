@@ -3,7 +3,7 @@ name: Follow zelium
 # zelium moves to a new Helium by bumping its helium-linux submodule. This finds the
 # helium-windows commit that pins the same helium-chromium, moves the zelium submodule (the CI
 # package every workflow here loads, git rev-parse HEAD:zelium) to zelium's main when its ci/ or
-# tools/reapi-trust-proxy/ changed, and opens a pull request for both.
+# tools/reapi-trust-proxy/ changed, and proposes both in one branch.
 #
 # The submodule pins only the CI tooling: main.yml builds whatever zelium-ref names. A new CI
 # package that writes another build-steps.yml is left to a person, since GITHUB_TOKEN may not push
@@ -20,6 +20,8 @@ permissions:
 
 jobs:
   bump:
+    outputs:
+      candidate: ${{ steps.commit.outputs.candidate }}
     runs-on: ubuntu-latest
     steps:
       # No token left in the checkout's git config for the steps below, which run align.py and
@@ -111,18 +113,27 @@ jobs:
             parts+=("zelium-${ZELIUM:0:12}")
           fi
           branch="bump/$(IFS=-; echo "${parts[*]}")"
-          # A public repository: listing its branches takes no token.
-          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
-            echo "$branch already exists"
-            exit 0
-          fi
           title="Move ${subjects[0]}${subjects[1]:+ and ${subjects[1]}}"
           printf '%s\n\n' "${body[@]}" > "$RUNNER_TEMP/pull-request.md"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898099+github-actions[bot]@users.noreply.github.com'
-          git switch -c "$branch"
-          git commit -m "$title"
+          # A previous run may have pushed the branch without opening a pull request.
+          ref="refs/remotes/origin/$branch"
+          if git show-ref --verify --quiet "$ref"; then
+            if ! git diff --cached --quiet "$ref" -- helium-windows zelium ||
+               ! git diff --quiet "HEAD...$ref" -- . ':!helium-windows' ':!zelium'; then
+              echo "::error::$branch does not match the proposed submodule update"
+              exit 1
+            fi
+            candidate=$(git rev-parse "$ref")
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898099+github-actions[bot]@users.noreply.github.com'
+            git switch -c "$branch"
+            git commit -m "$title"
+            candidate=$(git rev-parse HEAD)
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          fi
           {
+            echo "candidate=$candidate"
             echo "branch=$branch"
             echo "title=$title"
           } >> "$GITHUB_OUTPUT"
@@ -130,7 +141,7 @@ jobs:
       # The job's token, for this push alone: as an HTTP header of this one git command, never in
       # the checkout's config.
       - name: Push the branch
-        if: steps.commit.outputs.branch != ''
+        if: steps.commit.outputs.push == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.commit.outputs.branch }}
@@ -140,13 +151,41 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push origin "HEAD:refs/heads/$BRANCH"
 
-      # Needs "Allow GitHub Actions to create and approve pull requests" in the repository's
-      # Actions settings. A pull request opened with GITHUB_TOKEN starts no workflows, so run
-      # Lint on its branch by hand (or close and reopen it).
       - name: Open a pull request
         if: steps.commit.outputs.branch != ''
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.commit.outputs.branch }}
           TITLE: ${{ steps.commit.outputs.title }}
-        run: gh pr create --head "$BRANCH" --title "$TITLE" --body-file "$RUNNER_TEMP/pull-request.md"
+        run: |
+          existing=$(gh pr list --head "$BRANCH" --base "$GITHUB_REF_NAME" --state all \
+            --json isCrossRepository,state,url --jq '.[] | select(.isCrossRepository == false) | .state + " " + .url')
+          if [ -n "$existing" ]; then
+            echo "$existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if result=$(gh pr create --head "$BRANCH" --base "$GITHUB_REF_NAME" --title "$TITLE" \
+              --body-file "$RUNNER_TEMP/pull-request.md" 2>&1); then
+            echo "$result" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$result" == *"GitHub Actions is not permitted to create or approve pull requests (createPullRequest)"* ]]; then
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$GITHUB_REF_NAME...$BRANCH?expand=1"
+            echo "::notice::Automatic pull requests are disabled. Review the update at $url"
+            {
+              echo "[$TITLE]($url)"
+              echo
+              cat "$RUNNER_TEMP/pull-request.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$result" >&2
+            exit 1
+          fi
+
+  # A branch pushed with GITHUB_TOKEN does not trigger the usual push checks.
+  validate:
+    needs: bump
+    if: needs.bump.outputs.candidate != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint.yml
+    with:
+      candidate: ${{ needs.bump.outputs.candidate }}

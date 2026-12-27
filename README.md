@@ -68,7 +68,7 @@ that only a Windows build needs. Each goes once Helium moves to a Chromium that 
 | `lint.yml` | the workflows (actionlint), that `build-steps.yml` is the chain's, the scripts and their tests, and the patches against zelium `main` |
 | `warm-helium-cache.yml` (run by hand) | fills the remote cache for a new Helium release before zelium moves to it: [Cache warm-up](#cache-warm-up) |
 | `warm-helium-shard.yml` | one shard of it |
-| `bump.yml` (daily) | opens a pull request when zelium moves to a Helium that helium-windows has, or changes its CI package: [zelium's CI package](#zeliums-ci-package) |
+| `bump.yml` (daily) | proposes and checks an update when zelium moves to a Helium that helium-windows has, or changes its CI package: [zelium's CI package](#zeliums-ci-package) |
 
 `main.yml` first runs, on a Linux runner and in a few minutes, everything that can fail before
 compiling: the Helium alignment, zelium's `scripts/check_patches.py`, and every patch against the
@@ -140,6 +140,11 @@ changed there and the new package writes the same `build-steps.yml`: a pull requ
 `GITHUB_TOKEN` cannot change a workflow. Otherwise it leaves a notice, and the move is by hand:
 check out the new commit in `zelium`, write `build-steps.yml` again ([Build stages](#build-stages)),
 and commit both.
+
+The workflow checks the proposed commit with Lint using read-only permissions. It reuses a
+matching branch and links to any existing pull request. If repository settings prevent Actions
+from opening pull requests, the run summary links to the comparison where a maintainer can open
+one. Other errors still fail the run.
 
 ### Smoke test
 

@@ -811,7 +811,10 @@ class PinnedActionsTest(unittest.TestCase):
     def test_dependabot_updates_them(self):
         text = (GITHUB_DIR / 'dependabot.yml').read_text()
         self.assertIn('package-ecosystem: github-actions', text)
-        self.assertIn('      - /\n      - /.github/actions/*\n', text)
+        directories = set(re.findall(r'^      - (/\S*)$', text, re.MULTILINE))
+        actions = {'/' + path.parent.relative_to(ROOT_DIR).as_posix()
+                   for path in ACTIONS.glob('*/action.yml')}
+        self.assertEqual(directories, {'/'} | actions)
         self.assertIn('interval: weekly', text)
 
     def test_actionlint_is_checked_before_it_runs(self):
@@ -1160,6 +1163,41 @@ class BumpTest(unittest.TestCase):
         self.assertIn('diff --quiet "$pin" "$main" -- ci tools/reapi-trust-proxy', script)
         self.assertNotIn('.github/workflows/build-steps.yml\n          git add', script)
         self.assertNotIn('git add .github', bump)
+
+    def test_proposal_after_a_push(self):
+        script = step_script((WORKFLOWS / 'bump.yml').read_text(), 'Open a pull request')
+        fake = """
+        gh() {
+          case "$2" in
+            list) echo "$EXISTING" ;;
+            create) echo "$RESPONSE"; return "$STATUS" ;;
+            *) return 2 ;;
+          esac
+        }
+        """
+        denied = 'GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)'
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp) / 'summary'
+            (Path(temp) / 'pull-request.md').write_text('Details')
+            env = dict(PATH=os.environ['PATH'], BRANCH='bump/zelium-123', TITLE='Update',
+                       GITHUB_REF_NAME='main', GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=temp,
+                       GITHUB_SERVER_URL='https://github.com', GITHUB_REPOSITORY='org/repo')
+            for existing, response, status, expected in (
+                    ('', 'Created', '0', 'Created'),
+                    ('OPEN 1', 'unexpected create', '1', 'OPEN 1'),
+                    ('CLOSED 2', 'unexpected create', '1', 'CLOSED 2'),
+                    ('', denied, '1', 'compare/main...bump/zelium-123?expand=1'),
+                    ('', 'unavailable', '1', None)):
+                with self.subTest(existing=existing, response=response):
+                    summary.write_text('')
+                    result = bash_script(fake + script, dict(env, EXISTING=existing,
+                                                             RESPONSE=response, STATUS=status))
+                    if expected:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(expected, summary.read_text())
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(response, result.stderr)
 
     def test_token_only_where_it_pushes(self):
         bump = (WORKFLOWS / 'bump.yml').read_text()

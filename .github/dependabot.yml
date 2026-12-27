@@ -6,7 +6,12 @@ updates:
   - package-ecosystem: github-actions
     directories:
       - /
-      - /.github/actions/*
+      - /.github/actions/package
+      - /.github/actions/prepare-environment
+      - /.github/actions/repack
+      - /.github/actions/sign
+      - /.github/actions/stage
+      - /.github/actions/zelium-ci
     schedule:
       interval: weekly
     groups:
