@@ -33,6 +33,36 @@ SLOT = 'win-x64-official.thinlto'
 
 
 @unittest.skipUnless(HAS_CI, 'no zelium CI package (ZELIUM_CI or the submodule)')
+class SisoTest(unittest.TestCase):
+
+    def test_limit_and_count_only_new_warnings_even_on_failure(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, TMP=temp):
+            os.environ.pop('SISO_LIMITS', None)
+            old = Path(temp) / 'siso.exe.test.log.WARNING.1'
+            old.write_bytes(b'failed to flush stale\n')
+            with mock.patch('builtins.print') as report, self.assertRaises(RuntimeError):
+                with ci.siso_limits('write'):
+                    self.assertEqual(os.environ['SISO_LIMITS'], 'step=80')
+                    (Path(temp) / 'siso.exe.test.log.WARNING.2').write_bytes(
+                        b'retry backoff=42ms: no first byte in 5s\r\n'
+                        b'retry backoff=22ms: no ops in 30s\n'
+                        b'failed to flush private: rpc error: code = NotFound\n'
+                        b'failed to flush private: \xff\n')
+                    raise RuntimeError
+            self.assertNotIn('SISO_LIMITS', os.environ)
+            report.assert_called_once_with('siso flush: logs=1', 'first-byte-retries=1',
+                                           'missing=1', 'other=1', 'stalled-retries=1', flush=True)
+
+    def test_keep_explicit_limits_and_leave_offline_builds_alone(self):
+        with mock.patch.dict(os.environ, SISO_LIMITS='step=32'), mock.patch('builtins.print'):
+            with ci.siso_limits('read'):
+                self.assertEqual(os.environ['SISO_LIMITS'], 'step=32')
+            self.assertEqual(os.environ.pop('SISO_LIMITS'), 'step=32')
+            with ci.siso_limits('off'):
+                self.assertNotIn('SISO_LIMITS', os.environ)
+
+
+@unittest.skipUnless(HAS_CI, 'no zelium CI package (ZELIUM_CI or the submodule)')
 class ReportTest(unittest.TestCase):
 
     def test_report_appends_to_the_child_output(self):

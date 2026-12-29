@@ -298,7 +298,8 @@ def build(args, cache, stage_seconds=_CI_STAGE_SECONDS):
         return False
     # Not gn.autoninja(..., timeout): its stop cuts siso short of saving its state (see stage.py).
     try:
-        stage.autoninja(targets, jobs, timeout, siso_args)
+        with ci.siso_limits(cache):
+            stage.autoninja(targets, jobs, timeout, siso_args)
     except SystemExit as stop:
         if stop.code != 42:
             raise

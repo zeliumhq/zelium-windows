@@ -38,6 +38,8 @@ A link without the cache that does not finish puts the build back (`thinlto put-
 on from it: the packages never mix the two links.
 """
 
+import collections
+import contextlib
 import dataclasses
 import os
 import shutil
@@ -64,6 +66,66 @@ REBUILD_KEEP = 60 * 60
 # writes what came of it, restored, stale, reset or unknown.
 HANDED_FILE = 'zelium-windows-thinlto-handed'
 HANDED_STATUSES = ('restored', 'stale', 'reset', 'unknown')
+
+
+@contextlib.contextmanager
+def siso_limits(cache):
+    """Bound concurrent CI cache hits through output materialization, including retries."""
+    if cache == 'off':
+        yield
+        return
+
+    # The proxy verifies each blob before sending the first byte. Queuing thousands of
+    # steps can trip siso's five-second first-byte watchdog and repeat large downloads.
+    # Limit steps, not local compiler jobs or just the action-cache lookups.
+    previous = _warning_logs()
+    override = 'SISO_LIMITS' not in os.environ
+    if override:
+        os.environ['SISO_LIMITS'] = 'step=80'
+    try:
+        yield
+    finally:
+        if override:
+            os.environ.pop('SISO_LIMITS', None)
+        _report_flush(_warning_logs() - previous)
+
+
+def _warning_logs():
+    # Windows glog creates a new file per process in the temporary directory.
+    try:
+        return set(Path(os.environ['TMP']).glob('siso.exe.*.log.WARNING.*'))
+    except (KeyError, OSError):
+        return set()
+
+
+def _report_flush(logs):
+    """Only print fixed counters. Paths and RPC errors may contain sensitive data."""
+    counts = collections.Counter()
+    for path in logs:
+        try:
+            with path.open('rb') as stream:
+                for line in stream:
+                    if b'retry backoff=' in line:
+                        if b'no first byte in ' in line:
+                            counts['first-byte-retries'] += 1
+                        elif b'no ops in ' in line:
+                            counts['stalled-retries'] += 1
+                    elif b'failed to flush ' in line:
+                        error = line.lower()
+                        for marker, category in (
+                                (b'no ops in ', 'stalled'), (b'deadline exceeded', 'deadline'),
+                                (b'code = notfound', 'missing'), (b'code = unavailable', 'unavailable'),
+                                (b'code = dataloss', 'data-loss'), (b'access is denied', 'denied'),
+                                (b'being used by another process', 'locked')):
+                            if marker in error:
+                                counts[category] += 1
+                                break
+                        else:
+                            counts['other'] += 1
+        except OSError:
+            counts['unreadable'] += 1
+    print(f'siso flush: logs={len(logs)}', *(f'{k}={v}' for k, v in sorted(counts.items())),
+          flush=True)
 
 
 def _flag(value):
