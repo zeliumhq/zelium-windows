@@ -75,13 +75,13 @@ def siso_limits(cache):
         yield
         return
 
-    # The proxy verifies each blob before sending the first byte. Queuing thousands of
-    # steps can trip siso's five-second first-byte watchdog and repeat large downloads.
-    # Limit steps, not local compiler jobs or just the action-cache lookups.
+    # The proxy verifies each blob before sending the first byte. Concurrent downloads
+    # share bandwidth, so even 80 steps can push large objects past siso's five-second
+    # first-byte timeout. Bound the whole step through the write to disk.
     previous = _warning_logs()
     override = 'SISO_LIMITS' not in os.environ
     if override:
-        os.environ['SISO_LIMITS'] = 'step=80'
+        os.environ['SISO_LIMITS'] = 'step=48'
     try:
         yield
     finally:

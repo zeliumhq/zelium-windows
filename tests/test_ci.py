@@ -42,7 +42,7 @@ class SisoTest(unittest.TestCase):
             old.write_bytes(b'failed to flush stale\n')
             with mock.patch('builtins.print') as report, self.assertRaises(RuntimeError):
                 with ci.siso_limits('write'):
-                    self.assertEqual(os.environ['SISO_LIMITS'], 'step=80')
+                    self.assertEqual(os.environ['SISO_LIMITS'], 'step=48')
                     (Path(temp) / 'siso.exe.test.log.WARNING.2').write_bytes(
                         b'retry backoff=42ms: no first byte in 5s\r\n'
                         b'retry backoff=22ms: no ops in 30s\n'
