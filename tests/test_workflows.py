@@ -1159,65 +1159,85 @@ class BumpTest(unittest.TestCase):
     def test_chain_checked_before_the_submodule_moves(self):
         bump = (WORKFLOWS / 'bump.yml').read_text()
         script = step_script(bump, "Move the zelium submodule to zelium's main")
-        self.assertLess(script.index('chain --platform windows --check'), script.index('git add zelium'))
+        self.assertLess(script.index('chain --platform windows --check'), script.index('echo "commit=$main"'))
         self.assertIn('diff --quiet "$pin" "$main" -- ci tools/reapi-trust-proxy', script)
         self.assertNotIn('.github/workflows/build-steps.yml\n          git add', script)
         self.assertNotIn('git add .github', bump)
 
-    def test_proposal_after_a_push(self):
-        script = step_script((WORKFLOWS / 'bump.yml').read_text(), 'Open a pull request')
-        fake = """
-        gh() {
-          case "$2" in
-            list) echo "$EXISTING" ;;
-            create) echo "$RESPONSE"; return "$STATUS" ;;
-            *) return 2 ;;
-          esac
-        }
-        """
-        denied = 'GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)'
-        with tempfile.TemporaryDirectory() as temp:
-            summary = Path(temp) / 'summary'
-            (Path(temp) / 'pull-request.md').write_text('Details')
-            env = dict(PATH=os.environ['PATH'], BRANCH='bump/zelium-123', TITLE='Update',
-                       GITHUB_REF_NAME='main', GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=temp,
-                       GITHUB_SERVER_URL='https://github.com', GITHUB_REPOSITORY='org/repo')
-            for existing, response, status, expected in (
-                    ('', 'Created', '0', 'Created'),
-                    ('OPEN 1', 'unexpected create', '1', 'OPEN 1'),
-                    ('CLOSED 2', 'unexpected create', '1', 'CLOSED 2'),
-                    ('', denied, '1', 'compare/main...bump/zelium-123?expand=1'),
-                    ('', 'unavailable', '1', None)):
-                with self.subTest(existing=existing, response=response):
-                    summary.write_text('')
-                    result = bash_script(fake + script, dict(env, EXISTING=existing,
-                                                             RESPONSE=response, STATUS=status))
-                    if expected:
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertIn(expected, summary.read_text())
-                    else:
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn(response, result.stderr)
-
-    def test_token_only_where_it_pushes(self):
+    def test_only_publish_the_checked_commit(self):
         bump = (WORKFLOWS / 'bump.yml').read_text()
+        flow = jobs(bump)
+        self.assertNotIn('pull-requests:', bump)
+        self.assertNotIn('gh pr', bump)
+        self.assertIn('permissions:\n  contents: read', bump)
+        for job in ('bump', 'validate'):
+            self.assertNotIn('contents: write', flow[job])
+        self.assertIn("if: github.ref == 'refs/heads/main'", flow['bump'])
+        self.assertIn("if: steps.bump.outputs.waiting != 'true'", flow['bump'])
+        self.assertIn("if: needs.bump.outputs.helium != '' || needs.bump.outputs.zelium != ''", flow['stage'])
+        self.assertIn('uses: ./.github/workflows/lint.yml', flow['validate'])
+        self.assertIn('candidate: ${{ needs.stage.outputs.candidate }}', flow['validate'])
+        self.assertIn('needs: [bump, stage, validate]', flow['publish'])
+        self.assertIn("if: github.ref == 'refs/heads/main' && needs.validate.result == 'success'",
+                      flow['publish'])
+        self.assertIn('ref: ${{ needs.stage.outputs.candidate }}', flow['publish'])
+        self.assertIn("if: always() && needs.stage.result == 'success'", flow['cleanup'])
+        self.assertIn('BRANCH: ${{ needs.stage.outputs.branch }}', flow['cleanup'])
         self.assertEqual(bump.count('actions/checkout@'), bump.count('persist-credentials: false'))
-        found = steps(jobs(bump)['bump'], indent=6)
-        for name, step in found.items():
-            step = '\n'.join(line for line in step.splitlines() if not line.lstrip().startswith('#'))
-            with self.subTest(step=name):
-                if name in ('Push the branch', 'Open a pull request'):
-                    self.assertIn('GH_TOKEN: ${{ github.token }}', step)
-                else:
-                    self.assertNotIn('token', step.replace('takes no token', ''))
-                if name == 'Push the branch':
-                    self.assertIn('push origin "HEAD:refs/heads/$BRANCH"', step)
-                    self.assertIn('echo "::add-mask::$auth"', step)
-                else:
-                    self.assertNotIn('git push', step)
-                    self.assertNotIn(' push origin', step)
+        for job in ('stage', 'publish'):
+            self.assertNotIn('submodules:', flow[job])
+            self.assertIn('echo "::add-mask::$auth"', flow[job])
         self.assertNotIn('git config http', bump)
         self.assertNotIn('gh auth setup-git', bump)
+
+    def test_fast_forward(self):
+        bump = (WORKFLOWS / 'bump.yml').read_text()
+        commit = step_script(bump, 'Commit the submodule updates')
+        stage = step_script(bump, 'Push the candidate')
+        publish = step_script(bump, 'Fast-forward main')
+        for helium, zelium, race in (('1' * 40, '', ''), ('', '2' * 40, ''),
+                                     ('1' * 40, '2' * 40, ''), ('1' * 40, '', 'windows'),
+                                     ('', '2' * 40, 'zelium')):
+            with self.subTest(helium=helium, zelium=zelium, race=race), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                remote = root / 'origin.git'
+                output = root / 'output'
+
+                def git(*args):
+                    return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+                git('init', '-q', '-b', 'main')
+                git('init', '-q', '--bare', '-b', 'main', str(remote))
+                git('remote', 'add', 'origin', str(remote))
+                git('config', 'url.' + str(remote) + '.insteadOf', 'https://github.com/zeliumhq/zelium.git')
+                for path in ('helium-windows', 'zelium'):
+                    git('update-index', '--add', '--cacheinfo', '160000,' + 'a' * 40 + ',' + path)
+                git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'Base')
+                git('push', '-q', 'origin', 'main')
+                base = git('rev-parse', 'HEAD')
+                env = dict(PATH=os.environ['PATH'], GITHUB_OUTPUT=str(output), GITHUB_SHA=base,
+                           GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1', HELIUM=helium, ZELIUM=zelium,
+                           GH_TOKEN='', SOURCE=base)
+                result = bash_script(commit, env, root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+                env['BRANCH'] = values['branch']
+                result = bash_script(stage, env, root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(git('--git-dir', str(remote), 'rev-parse', 'main'), base)
+                self.assertEqual(git('rev-parse', 'HEAD:helium-windows'), helium or 'a' * 40)
+                self.assertEqual(git('rev-parse', 'HEAD:zelium'), zelium or 'a' * 40)
+                expected = values['candidate']
+                if race == 'windows':
+                    other = git('commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'Concurrent update')
+                    git('push', '-q', 'origin', other + ':refs/heads/main')
+                    env['SOURCE'] = expected = other
+                elif race == 'zelium':
+                    env['SOURCE'] = 'f' * 40
+                    expected = base
+                result = bash_script(publish, env, root)
+                self.assertEqual(result.returncode == 0, not race, result.stderr)
+                self.assertEqual(git('--git-dir', str(remote), 'rev-parse', 'main'), expected)
 
 
 class WindowsSdkTest(unittest.TestCase):

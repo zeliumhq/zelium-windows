@@ -3,7 +3,7 @@ name: Follow zelium
 # zelium moves to a new Helium by bumping its helium-linux submodule. This finds the
 # helium-windows commit that pins the same helium-chromium, moves the zelium submodule (the CI
 # package every workflow here loads, git rev-parse HEAD:zelium) to zelium's main when its ci/ or
-# tools/reapi-trust-proxy/ changed, and proposes both in one branch.
+# tools/reapi-trust-proxy/ changed, and fast-forwards main after both Lint jobs pass.
 #
 # The submodule pins only the CI tooling: main.yml builds whatever zelium-ref names. A new CI
 # package that writes another build-steps.yml is left to a person, since GITHUB_TOKEN may not push
@@ -15,17 +15,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+concurrency:
+  group: follow-zelium-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   bump:
+    if: github.ref == 'refs/heads/main'
     outputs:
-      candidate: ${{ steps.commit.outputs.candidate }}
+      helium: ${{ steps.bump.outputs.commit }}
+      zelium: ${{ steps.ci.outputs.commit }}
+      source: ${{ steps.source.outputs.commit }}
     runs-on: ubuntu-latest
     steps:
-      # No token left in the checkout's git config for the steps below, which run align.py and
-      # the new CI package's chain.py: only the push step gets one.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
@@ -44,6 +48,10 @@ jobs:
           path: zelium
           persist-credentials: false
 
+      - name: Record the source commit
+        id: source
+        run: echo "commit=$(git -C zelium rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Move helium-windows to zelium's Helium
         id: bump
         run: |
@@ -51,16 +59,14 @@ jobs:
           python3 tools/align.py bump --zelium zelium || code=$?
           if [ "$code" = 3 ]; then
             echo "::notice::helium-windows has no commit on zelium's Helium yet"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "waiting=true" >> "$GITHUB_OUTPUT"
             exit 0
           elif [ "$code" != 0 ]; then
             exit "$code"
           fi
           if git diff --cached --quiet -- helium-windows; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "helium-windows already pins zelium's Helium"
           else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "commit=$(git -C helium-windows rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
 
@@ -68,80 +74,68 @@ jobs:
       # new package's own chain.py (lint.yml does the same with the pinned one).
       - name: Move the zelium submodule to zelium's main
         id: ci
+        if: steps.bump.outputs.waiting != 'true'
         run: |
           pin=$(git rev-parse HEAD:zelium)
           main=$(git -C zelium rev-parse HEAD)
           if [ "$pin" = "$main" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "The zelium submodule pins zelium's main already"
             exit 0
           fi
           python3 "$ZELIUM_CI/zelium_ci" retry --what 'Fetching the pinned zelium' -- \
             git -C zelium fetch -q --depth 1 origin "$pin"
           if git -C zelium diff --quiet "$pin" "$main" -- ci tools/reapi-trust-proxy; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "zelium's CI package is the same at main ($main) as at the pin ($pin)"
             exit 0
           fi
           if ! python3 zelium/ci/zelium_ci chain --platform windows --check \
               --output .github/workflows/build-steps.yml \
               --pins '.github/workflows/*.yml' --pins '.github/actions/*/action.yml'; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::zelium's CI package at $main writes another build-steps.yml; move the submodule and write build-steps.yml again by hand (README.md, \"Build stages\")"
             exit 0
           fi
-          git add zelium
-          echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "commit=$main" >> "$GITHUB_OUTPUT"
 
-      - name: Commit the change
+  # Only the two gitlinks are carried over from the read-only job. Keep the candidate
+  # reachable for checkout by SHA while Lint runs, without starting a second workflow.
+  stage:
+    needs: bump
+    if: needs.bump.outputs.helium != '' || needs.bump.outputs.zelium != ''
+    permissions:
+      contents: write
+    outputs:
+      candidate: ${{ steps.commit.outputs.candidate }}
+      branch: ${{ steps.commit.outputs.branch }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Commit the submodule updates
         id: commit
-        if: steps.bump.outputs.changed == 'true' || steps.ci.outputs.changed == 'true'
         env:
-          HELIUM: ${{ steps.bump.outputs.changed == 'true' && steps.bump.outputs.commit || '' }}
-          ZELIUM: ${{ steps.ci.outputs.changed == 'true' && steps.ci.outputs.commit || '' }}
+          HELIUM: ${{ needs.bump.outputs.helium }}
+          ZELIUM: ${{ needs.bump.outputs.zelium }}
         run: |
-          subjects=() body=() parts=()
+          subjects=()
           if [ -n "$HELIUM" ]; then
+            [[ "$HELIUM" =~ ^[0-9a-f]{40}$ ]]
+            git update-index --cacheinfo "160000,$HELIUM,helium-windows"
             subjects+=("helium-windows to ${HELIUM:0:12}")
-            body+=("zelium's helium-linux now pins a helium-chromium that helium-windows ${HELIUM} also pins. Check that the patches still apply (Lint) before merging.")
-            parts+=("helium-windows-${HELIUM:0:12}")
           fi
           if [ -n "$ZELIUM" ]; then
+            [[ "$ZELIUM" =~ ^[0-9a-f]{40}$ ]]
+            git update-index --cacheinfo "160000,$ZELIUM,zelium"
             subjects+=("zelium's CI package to ${ZELIUM:0:12}")
-            body+=("zeliumhq/zelium ${ZELIUM} changed ci/ or tools/reapi-trust-proxy/; its chain writes the same build-steps.yml.")
-            parts+=("zelium-${ZELIUM:0:12}")
           fi
-          branch="bump/$(IFS=-; echo "${parts[*]}")"
-          title="Move ${subjects[0]}${subjects[1]:+ and ${subjects[1]}}"
-          printf '%s\n\n' "${body[@]}" > "$RUNNER_TEMP/pull-request.md"
-          # A previous run may have pushed the branch without opening a pull request.
-          ref="refs/remotes/origin/$branch"
-          if git show-ref --verify --quiet "$ref"; then
-            if ! git diff --cached --quiet "$ref" -- helium-windows zelium ||
-               ! git diff --quiet "HEAD...$ref" -- . ':!helium-windows' ':!zelium'; then
-              echo "::error::$branch does not match the proposed submodule update"
-              exit 1
-            fi
-            candidate=$(git rev-parse "$ref")
-          else
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898099+github-actions[bot]@users.noreply.github.com'
-            git switch -c "$branch"
-            git commit -m "$title"
-            candidate=$(git rev-parse HEAD)
-            echo "push=true" >> "$GITHUB_OUTPUT"
-          fi
-          {
-            echo "candidate=$candidate"
-            echo "branch=$branch"
-            echo "title=$title"
-          } >> "$GITHUB_OUTPUT"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898099+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Move ${subjects[0]}${subjects[1]:+ and ${subjects[1]}}"
+          echo "candidate=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "branch=bump/check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      # The job's token, for this push alone: as an HTTP header of this one git command, never in
-      # the checkout's config.
-      - name: Push the branch
-        if: steps.commit.outputs.push == 'true'
+      - name: Push the candidate
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.commit.outputs.branch }}
@@ -151,41 +145,51 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             push origin "HEAD:refs/heads/$BRANCH"
 
-      - name: Open a pull request
-        if: steps.commit.outputs.branch != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ steps.commit.outputs.branch }}
-          TITLE: ${{ steps.commit.outputs.title }}
-        run: |
-          existing=$(gh pr list --head "$BRANCH" --base "$GITHUB_REF_NAME" --state all \
-            --json isCrossRepository,state,url --jq '.[] | select(.isCrossRepository == false) | .state + " " + .url')
-          if [ -n "$existing" ]; then
-            echo "$existing" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if result=$(gh pr create --head "$BRANCH" --base "$GITHUB_REF_NAME" --title "$TITLE" \
-              --body-file "$RUNNER_TEMP/pull-request.md" 2>&1); then
-            echo "$result" >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$result" == *"GitHub Actions is not permitted to create or approve pull requests (createPullRequest)"* ]]; then
-            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$GITHUB_REF_NAME...$BRANCH?expand=1"
-            echo "::notice::Automatic pull requests are disabled. Review the update at $url"
-            {
-              echo "[$TITLE]($url)"
-              echo
-              cat "$RUNNER_TEMP/pull-request.md"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "$result" >&2
-            exit 1
-          fi
-
-  # A branch pushed with GITHUB_TOKEN does not trigger the usual push checks.
   validate:
-    needs: bump
-    if: needs.bump.outputs.candidate != ''
-    permissions:
-      contents: read
+    needs: stage
     uses: ./.github/workflows/lint.yml
     with:
-      candidate: ${{ needs.bump.outputs.candidate }}
+      candidate: ${{ needs.stage.outputs.candidate }}
+
+  publish:
+    needs: [bump, stage, validate]
+    if: github.ref == 'refs/heads/main' && needs.validate.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.stage.outputs.candidate }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Fast-forward main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.bump.outputs.source }}
+        run: |
+          test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
+          current=$(git ls-remote --exit-code https://github.com/zeliumhq/zelium.git refs/heads/main)
+          if [ "${current%%[[:space:]]*}" != "$SOURCE" ]; then
+            echo "::error::zelium changed during validation. Run Follow zelium again."
+            exit 1
+          fi
+          # A concurrent push to main makes this a non-fast-forward and Git refuses it.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push origin HEAD:refs/heads/main
+
+  cleanup:
+    needs: [stage, validate, publish]
+    if: always() && needs.stage.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove the temporary branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.stage.outputs.branch }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"

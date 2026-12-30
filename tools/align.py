@@ -11,7 +11,7 @@ commits ahead of helium-linux's; it is never right to just take its latest commi
 
     align.py check   exit 1 unless helium-windows pins zelium's helium-chromium
     align.py find    print the newest helium-windows commit that pins it
-    align.py bump    check that commit out in the helium-windows submodule (for a PR)
+    align.py bump    check that commit out in the helium-windows submodule and stage it
 
 find and bump exit with 3 when no helium-windows commit pins it yet.
 
